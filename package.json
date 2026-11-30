@@ -11,7 +11,8 @@
         "db:migrate:columns": "node src/utils/runAllColumnMigrations.js",
         "db:migrate:kyc": "node src/utils/migrateKyc.js",
         "db:seed": "node src/utils/seed.js",
-        "create-admin": "node src/utils/createAdmin.js"
+        "create-admin": "node src/utils/createAdmin.js",
+        "audit:emails": "node src/utils/auditUserEmails.js"
     },
     "keywords": [
         "elearning",
@@ -39,6 +40,7 @@
         "razorpay": "^2.9.6",
         "swagger-ui-express": "^5.0.1",
         "uuid": "^9.0.1",
+        "validator": "^13.15.23",
         "web-push": "^3.6.7",
         "yamljs": "^0.3.0"
     },

@@ -1,7 +1,52 @@
+const bcrypt = require("bcryptjs");
 const { query } = require("../config/database");
 const { REQUEST_STATUS } = require("../utils/constants");
 const { normalizeImageUrl } = require("../utils/helpers");
 const { createNotification } = require("./notificationController");
+const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
+const { normalizePhone, findUserByPhone } = require("../utils/phone");
+const {
+    ADMIN_RESET_TTL_HOURS,
+    SETUP_TTL_HOURS,
+    issuePasswordToken,
+    endAllSessions,
+    unusablePasswordHash,
+} = require("../utils/passwordTokens");
+const {
+    sendPasswordResetEmail,
+    sendAccountSetupEmail,
+} = require("../config/email");
+
+// What the admin UI gets back about a user (never the password hash)
+const USER_PUBLIC_COLUMNS =
+    "id, email, phone, phone_verified, email_verified, first_name, last_name, role, is_active, created_at";
+
+const fullName = (user) =>
+    `${user.first_name || ""} ${user.last_name || ""}`.trim() || user.email;
+
+/**
+ * 409 body when an email already belongs to a user. Carries the user so the
+ * admin UI can offer to edit or delete them, even if they aren't on the
+ * page of the list being shown.
+ */
+const userExistsResponse = (user, field = "email") => ({
+    success: false,
+    code: "USER_EXISTS",
+    field,
+    message:
+        field === "phone"
+            ? `This mobile number is already used by ${fullName(user)} (${user.email})`
+            : `A user with this email already exists: ${fullName(user)} (${user.email})`,
+    data: { existing_user: user },
+});
+
+// Filter pills on the admin Users tab
+const USER_LIST_FILTERS = {
+    admin: "u.role = 'admin'",
+    student_kyc: "ck.status = 'verified'",
+    business_kyc: "pk.status = 'verified'",
+    both_kyc: "ck.status = 'verified' AND pk.status = 'verified'",
+};
 
 /**
  * Get admin dashboard statistics
@@ -356,16 +401,89 @@ const getDashboard = async (req, res, next) => {
 
 /**
  * Get all users (Admin only)
+ * Query: page, limit (max 100), search (name or email), role, filter
+ * (admin | student_kyc | business_kyc | both_kyc). Also returns counts per
+ * filter for the current search, so the tab can show them without loading
+ * every user.
  */
 const getAllUsers = async (req, res, next) => {
     try {
-        const { page = 1, limit = 10, role, search } = req.query;
-        const offset = (parseInt(page) - 1) * parseInt(limit);
+        const page = Math.max(parseInt(req.query.page) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 100);
+        const offset = (page - 1) * limit;
+        const { role, filter } = req.query;
+        const search =
+            typeof req.query.search === "string" ? req.query.search.trim() : "";
 
-        let queryText = `
-            SELECT 
+        const fromClause = `
+             FROM users u
+             LEFT JOIN kyc_verifications ck         ON ck.user_id = u.id
+             LEFT JOIN product_kyc_verifications pk  ON pk.user_id = u.id`;
+
+        // Search applies to both the counts and the list
+        const searchParams = [];
+        let searchWhere = "";
+        if (search) {
+            searchParams.push(`%${search}%`);
+            const conditions = [
+                "u.email ILIKE $1",
+                "u.first_name ILIKE $1",
+                "u.last_name ILIKE $1",
+                "CONCAT_WS(' ', u.first_name, u.last_name) ILIKE $1",
+                "u.phone ILIKE $1",
+            ];
+            // A full mobile number in any format finds its stored form
+            const phone = normalizePhone(search);
+            if (phone) {
+                searchParams.push(phone);
+                conditions.push(`u.phone = $${searchParams.length}`);
+            }
+            // A full address also finds the stored form of it, e.g.
+            // John.Doe@Gmail.com finds johndoe@gmail.com
+            const canonical = canonicalEmail(search);
+            if (canonical) {
+                searchParams.push(canonical);
+                conditions.push("u.email = $2");
+            }
+            searchWhere = ` AND (${conditions.join(" OR ")})`;
+        }
+
+        const listParams = [...searchParams];
+        let listWhere = `WHERE 1=1${searchWhere}`;
+        if (role === "user" || role === "admin") {
+            listParams.push(role);
+            listWhere += ` AND u.role = $${listParams.length}`;
+        }
+        if (USER_LIST_FILTERS[filter]) {
+            listWhere += ` AND ${USER_LIST_FILTERS[filter]}`;
+        }
+
+        const countsResult = await query(
+            `SELECT
+                COUNT(*) AS count_all,
+                COUNT(*) FILTER (WHERE ${USER_LIST_FILTERS.admin}) AS count_admin,
+                COUNT(*) FILTER (WHERE ${USER_LIST_FILTERS.student_kyc}) AS count_student_kyc,
+                COUNT(*) FILTER (WHERE ${USER_LIST_FILTERS.business_kyc}) AS count_business_kyc,
+                COUNT(*) FILTER (WHERE ${USER_LIST_FILTERS.both_kyc}) AS count_both_kyc
+             ${fromClause}
+             WHERE 1=1${searchWhere}`,
+            searchParams
+        );
+        const c = countsResult.rows[0] || {};
+
+        const totalResult = await query(
+            `SELECT COUNT(*) AS total ${fromClause} ${listWhere}`,
+            listParams
+        );
+        const total = parseInt(totalResult.rows[0].total);
+
+        listParams.push(limit, offset);
+        const result = await query(
+            `SELECT
                 u.id,
                 u.email,
+                u.phone,
+                u.phone_verified,
                 u.first_name,
                 u.last_name,
                 u.role,
@@ -384,55 +502,29 @@ const getAllUsers = async (req, res, next) => {
                 ck.business_upgraded_at    AS course_kyc_business_upgraded_at,
                 -- Product KYC (product_kyc_verifications)
                 pk.status                  AS product_kyc_status
-             FROM users u
-             LEFT JOIN kyc_verifications ck         ON ck.user_id = u.id
-             LEFT JOIN product_kyc_verifications pk  ON pk.user_id = u.id
-             WHERE 1=1
-        `;
-
-        const params = [];
-        let paramCount = 1;
-
-        if (role) {
-            queryText += ` AND u.role = $${paramCount++}`;
-            params.push(role);
-        }
-
-        if (search) {
-            queryText += ` AND (
-                u.email ILIKE $${paramCount} OR
-                u.first_name ILIKE $${paramCount} OR
-                u.last_name ILIKE $${paramCount}
-            )`;
-            params.push(`%${search}%`);
-            paramCount++;
-        }
-
-        // Get total count
-        const countResult = await query(
-            queryText.replace(
-                /SELECT[\s\S]*FROM/,
-                "SELECT COUNT(*) as total FROM"
-            ),
-            params
+             ${fromClause}
+             ${listWhere}
+             ORDER BY u.created_at DESC
+             LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+            listParams
         );
-        const total = parseInt(countResult.rows[0].total);
-
-        // Get paginated results
-        queryText += ` ORDER BY u.created_at DESC LIMIT $${paramCount++} OFFSET $${paramCount++}`;
-        params.push(parseInt(limit), offset);
-
-        const result = await query(queryText, params);
 
         res.json({
             success: true,
             data: {
                 users: result.rows,
                 pagination: {
-                    page: parseInt(page),
-                    limit: parseInt(limit),
+                    page,
+                    limit,
                     total,
-                    pages: Math.ceil(total / parseInt(limit)),
+                    pages: Math.ceil(total / limit),
+                },
+                counts: {
+                    all: parseInt(c.count_all) || 0,
+                    admin: parseInt(c.count_admin) || 0,
+                    student_kyc: parseInt(c.count_student_kyc) || 0,
+                    business_kyc: parseInt(c.count_business_kyc) || 0,
+                    both_kyc: parseInt(c.count_both_kyc) || 0,
                 },
             },
         });
@@ -516,76 +608,112 @@ const getAllRequests = async (req, res, next) => {
 
 /**
  * Create a new user (Admin only)
+ * Inputs are checked by adminCreateUserValidation. Without a password the
+ * user is emailed a link to set their own.
  */
 const createUser = async (req, res, next) => {
     try {
-        const {
-            email,
-            password,
-            first_name,
-            last_name,
-            role = "user",
-        } = req.body;
+        const { password, first_name, last_name, role = "user" } = req.body;
+        const email = canonicalEmail(req.body.email);
 
-        // Validation
-        if (!email || !password || !first_name || !last_name) {
+        if (!email) {
             return res.status(400).json({
                 success: false,
-                message:
-                    "Email, password, first name, and last name are required",
+                message: "Please provide a valid email address",
             });
         }
 
-        if (password.length < 6) {
-            return res.status(400).json({
-                success: false,
-                message: "Password must be at least 6 characters",
-            });
-        }
-
-        // Check if user already exists
-        const existingUser = await query(
-            "SELECT id FROM users WHERE email = $1",
-            [email]
+        // Matches the stored form and older rows saved as typed
+        const [existing] = await findUsersByEmail(
+            query,
+            req.body.email,
+            USER_PUBLIC_COLUMNS
         );
-
-        if (existingUser.rows.length > 0) {
-            return res.status(409).json({
-                success: false,
-                message: "User with this email already exists",
-            });
+        if (existing) {
+            return res.status(409).json(userExistsResponse(existing));
         }
 
-        // Hash password
-        const bcrypt = require("bcryptjs");
-        const password_hash = await bcrypt.hash(password, 12);
+        const phone = req.body.phone ? normalizePhone(req.body.phone) : null;
+        const phoneOwner = await findUserByPhone(query, phone, USER_PUBLIC_COLUMNS);
+        if (phoneOwner) {
+            return res.status(409).json(userExistsResponse(phoneOwner, "phone"));
+        }
 
-        // Create user
+        const sendSetupLink = !password;
+        const password_hash = sendSetupLink
+            ? await unusablePasswordHash()
+            : await bcrypt.hash(password, 12);
+
         const result = await query(
-            `INSERT INTO users (email, password_hash, first_name, last_name, role, email_verified)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING id, email, first_name, last_name, role, created_at`,
-            [email, password_hash, first_name, last_name, role, true]
+            `INSERT INTO users (email, password_hash, first_name, last_name, role, email_verified, phone)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING ${USER_PUBLIC_COLUMNS}`,
+            [email, password_hash, first_name, last_name, role, !sendSetupLink, phone]
         );
+        const user = result.rows[0];
+
+        if (!sendSetupLink) {
+            return res.status(201).json({
+                success: true,
+                data: user,
+                message: "User created successfully",
+            });
+        }
+
+        const setupToken = await issuePasswordToken(
+            query,
+            user.id,
+            SETUP_TTL_HOURS
+        );
+        const mail = await sendAccountSetupEmail(
+            user.email,
+            fullName(user),
+            setupToken,
+            null,
+            "3 days"
+        );
+        const setupEmailSent = Boolean(mail?.success);
 
         res.status(201).json({
             success: true,
-            data: result.rows[0],
-            message: "User created successfully",
+            data: user,
+            setup_email_sent: setupEmailSent,
+            message: setupEmailSent
+                ? `User created. A link to set their password was emailed to ${user.email}.`
+                : 'User created, but the set-password email could not be sent. Use "Send password reset link" on this user to try again.',
         });
     } catch (error) {
+        // Two creates for the same email/phone at once: report the winner
+        if (error.code === "23505") {
+            const [existing] = await findUsersByEmail(
+                query,
+                req.body.email,
+                USER_PUBLIC_COLUMNS
+            ).catch(() => []);
+            if (existing) {
+                return res.status(409).json(userExistsResponse(existing));
+            }
+            const phoneOwner = await findUserByPhone(
+                query,
+                normalizePhone(req.body.phone),
+                USER_PUBLIC_COLUMNS
+            ).catch(() => null);
+            if (phoneOwner) {
+                return res.status(409).json(userExistsResponse(phoneOwner, "phone"));
+            }
+        }
         next(error);
     }
 };
 
 /**
  * Update user (Admin only)
+ * Inputs are checked by adminUpdateUserValidation.
  */
 const updateUser = async (req, res, next) => {
     try {
         const { id } = req.params;
-        const { email, first_name, last_name, role, is_active, password } =
-            req.body;
+        const { first_name, last_name, role, is_active, password } = req.body;
 
         // Check if user exists
         const existingUser = await query(
@@ -605,20 +733,43 @@ const updateUser = async (req, res, next) => {
         const values = [];
         let paramCount = 1;
 
-        if (email && email !== existingUser.rows[0].email) {
-            // Check if new email already exists
-            const emailCheck = await query(
-                "SELECT id FROM users WHERE email = $1 AND id != $2",
-                [email, id]
-            );
-            if (emailCheck.rows.length > 0) {
-                return res.status(409).json({
+        if (req.body.email) {
+            const email = canonicalEmail(req.body.email);
+            if (!email) {
+                return res.status(400).json({
                     success: false,
-                    message: "Email already in use",
+                    message: "Please provide a valid email address",
                 });
             }
-            updates.push(`email = $${paramCount++}`);
-            values.push(email);
+
+            if (email !== existingUser.rows[0].email) {
+                const [conflict] = (
+                    await findUsersByEmail(
+                        query,
+                        req.body.email,
+                        USER_PUBLIC_COLUMNS
+                    )
+                ).filter((u) => u.id !== id);
+                if (conflict) {
+                    return res.status(409).json(userExistsResponse(conflict));
+                }
+                updates.push(`email = $${paramCount++}`);
+                values.push(email);
+            }
+        }
+
+        if (req.body.phone !== undefined) {
+            const phone = req.body.phone === "" || req.body.phone === null
+                ? null
+                : normalizePhone(req.body.phone);
+            const phoneOwner = await findUserByPhone(query, phone, USER_PUBLIC_COLUMNS, id);
+            if (phoneOwner) {
+                return res.status(409).json(userExistsResponse(phoneOwner, "phone"));
+            }
+            updates.push(`phone = $${paramCount}`);
+            // A different number is unverified again
+            updates.push(`phone_verified = (phone_verified AND phone IS NOT DISTINCT FROM $${paramCount++})`);
+            values.push(phone);
         }
 
         if (first_name !== undefined) {
@@ -642,22 +793,14 @@ const updateUser = async (req, res, next) => {
         }
 
         if (password) {
-            if (password.length < 6) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Password must be at least 6 characters",
-                });
-            }
-            const bcrypt = require("bcryptjs");
             const password_hash = await bcrypt.hash(password, 12);
             updates.push(`password_hash = $${paramCount++}`);
             values.push(password_hash);
         }
 
         if (updates.length === 0) {
-            // Get existing user and return
             const result = await query(
-                "SELECT id, email, first_name, last_name, role, is_active, created_at FROM users WHERE id = $1",
+                `SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = $1`,
                 [id]
             );
             return res.json({
@@ -673,16 +816,35 @@ const updateUser = async (req, res, next) => {
             `UPDATE users 
              SET ${updates.join(", ")}
              WHERE id = $${paramCount}
-             RETURNING id, email, first_name, last_name, role, is_active, created_at, updated_at`,
+             RETURNING ${USER_PUBLIC_COLUMNS}, updated_at`,
             values
         );
+
+        // A new password logs the user out everywhere
+        if (password) {
+            await endAllSessions(query, id);
+        }
 
         res.json({
             success: true,
             data: result.rows[0],
-            message: "User updated successfully",
+            message: password
+                ? "User updated. Their password was changed and they were logged out of all devices."
+                : "User updated successfully",
         });
     } catch (error) {
+        if (error.code === "23505") {
+            const [conflict] = (
+                await findUsersByEmail(
+                    query,
+                    req.body.email,
+                    USER_PUBLIC_COLUMNS
+                ).catch(() => [])
+            ).filter((u) => u.id !== req.params.id);
+            if (conflict) {
+                return res.status(409).json(userExistsResponse(conflict));
+            }
+        }
         next(error);
     }
 };
@@ -715,12 +877,84 @@ const deleteUser = async (req, res, next) => {
             });
         }
 
-        // Delete user (cascade will handle related records)
-        await query("DELETE FROM users WHERE id = $1", [id]);
+        // Delete user (cascade removes their enrolments, orders, sessions...)
+        try {
+            await query("DELETE FROM users WHERE id = $1", [id]);
+        } catch (error) {
+            // Records they created or approved as an admin (courses,
+            // products, access grants, KYC reviews) still point at them
+            if (error.code === "23503") {
+                return res.status(409).json({
+                    success: false,
+                    code: "USER_HAS_HISTORY",
+                    message:
+                        "This user can't be deleted because records they created or approved as an admin (courses, products, access grants or KYC reviews) still refer to them. Deactivate the account instead.",
+                });
+            }
+            throw error;
+        }
 
         res.json({
             success: true,
             message: "User deleted successfully",
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * Email a user a password reset link (Admin only). The admin never sees or
+ * chooses the password.
+ */
+const sendUserPasswordReset = async (req, res, next) => {
+    try {
+        const result = await query(
+            "SELECT id, email, first_name, last_name, is_active FROM users WHERE id = $1",
+            [req.params.id]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "User not found",
+            });
+        }
+
+        const user = result.rows[0];
+
+        if (!user.is_active) {
+            return res.status(400).json({
+                success: false,
+                message:
+                    "This account is deactivated. Activate it before sending a reset link.",
+            });
+        }
+
+        const resetToken = await issuePasswordToken(
+            query,
+            user.id,
+            ADMIN_RESET_TTL_HOURS
+        );
+        const mail = await sendPasswordResetEmail(
+            user.email,
+            fullName(user),
+            resetToken,
+            "24 hours"
+        );
+
+        if (!mail?.success) {
+            return res.status(502).json({
+                success: false,
+                code: "EMAIL_NOT_SENT",
+                message:
+                    "The reset link could not be emailed. Check the server's email settings and try again.",
+            });
+        }
+
+        res.json({
+            success: true,
+            message: `Password reset link sent to ${user.email}. It works for 24 hours.`,
         });
     } catch (error) {
         next(error);
@@ -1009,5 +1243,6 @@ module.exports = {
     createAnnouncement,
     getAnnouncements,
     deleteUser,
+    sendUserPasswordReset,
     getUserLoginDetails,
 };

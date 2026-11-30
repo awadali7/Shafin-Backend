@@ -180,22 +180,95 @@ const sendCourseAccessRejectedEmail = async (
 
 /**
  * Send password reset email
+ * @param {string} expiresIn how long the link works, e.g. "1 hour"
  */
-const sendPasswordResetEmail = async (userEmail, userName, resetToken) => {
+const sendPasswordResetEmail = async (
+    userEmail,
+    userName,
+    resetToken,
+    expiresIn = "1 hour"
+) => {
     const resetUrl = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}`;
     const subject = "Password Reset Request";
     const html = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
             <h2 style="color: #B00000;">Password Reset Request</h2>
-            <p>Hi ${userName},</p>
-            <p>You requested to reset your password. Click the link below to reset it:</p>
+            <p>Hi ${escapeHtml(userName)},</p>
+            <p>A password reset was requested for your DiagTools account. Click the link below to choose a new password:</p>
             <p><a href="${resetUrl}" style="background-color: #B00000; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;">Reset Password</a></p>
-            <p>This link will expire in 1 hour.</p>
-            <p>If you didn't request this, please ignore this email.</p>
-            <p>Best regards,<br>E-Learning Platform Team</p>
+            <p>This link will expire in ${escapeHtml(expiresIn)} and can be used once.</p>
+            <p>If you didn't request this, you can ignore this email: your password stays the same.</p>
+            <p>Best regards,<br>DiagTools India Team</p>
         </div>
     `;
     return await sendEmail(userEmail, subject, html);
+};
+
+/**
+ * Account created by an admin: email a link to set the first password.
+ * @param {string|null} courseName course they were enrolled in, if any
+ * @param {string} expiresIn how long the link works, e.g. "3 days"
+ */
+const sendAccountSetupEmail = async (
+    userEmail,
+    userName,
+    setupToken,
+    courseName = null,
+    expiresIn = "3 days"
+) => {
+    const setupUrl = `${process.env.FRONTEND_URL}/reset-password?token=${setupToken}&setup=1`;
+    const subject = "Your DiagTools account is ready: set your password";
+    const courseLine = courseName
+        ? `<p>You have been enrolled in <strong>${escapeHtml(courseName)}</strong>.</p>`
+        : "";
+    const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+            <h2 style="color: #B00000;">Welcome to DiagTools</h2>
+            <p>Hi ${escapeHtml(userName)},</p>
+            <p>An account has been created for you on DiagTools with this email address.</p>
+            ${courseLine}
+            <p>Click the button below to set your password, then log in with this email address.</p>
+            <p><a href="${setupUrl}" style="background-color: #B00000; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;">Set Password</a></p>
+            <p>This link will expire in ${escapeHtml(expiresIn)}. If it does, use "Forgot password?" on the login screen to get a new one.</p>
+            <p>Best regards,<br>DiagTools India Team</p>
+        </div>
+    `;
+    return await sendEmail(userEmail, subject, html);
+};
+
+/**
+ * One-time code for a website account: sign-up, email verification or
+ * password reset (utils/otp.js). The code is only ever in this email.
+ */
+const ACCOUNT_CODE_COPY = {
+    signup: {
+        subject: "Your DiagTools sign-up code",
+        intro: "Use this code to finish creating your DiagTools account:",
+    },
+    verify_email: {
+        subject: "Verify your email for DiagTools",
+        intro: "Use this code to verify your email address:",
+    },
+    reset_password: {
+        subject: "Your DiagTools password reset code",
+        intro: "Use this code to choose a new password:",
+    },
+};
+
+const sendAccountCodeEmail = async (userEmail, userName, code, purpose, ttlMinutes) => {
+    const copy = ACCOUNT_CODE_COPY[purpose] || ACCOUNT_CODE_COPY.verify_email;
+    const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+            <h2 style="color: #B00000;">${copy.subject}</h2>
+            <p>Hi ${escapeHtml(userName || "there")},</p>
+            <p>${copy.intro}</p>
+            <p style="font-size: 32px; font-weight: bold; letter-spacing: 8px; margin: 24px 0;">${escapeHtml(code)}</p>
+            <p>It expires in ${escapeHtml(ttlMinutes)} minutes. Don't share it with anyone: DiagTools staff will never ask for it.</p>
+            <p>If you didn't ask for this, you can ignore this email.</p>
+            <p>Best regards,<br>DiagTools India Team</p>
+        </div>
+    `;
+    return await sendEmail(userEmail, copy.subject, html, `${copy.intro} ${code} (expires in ${ttlMinutes} minutes)`);
 };
 
 // App signup names are user-supplied and emailed to any address typed in,
@@ -708,6 +781,8 @@ module.exports = {
     sendCoursePurchaseSuccessEmail,
     sendCourseAccessRejectedEmail,
     sendPasswordResetEmail,
+    sendAccountSetupEmail,
+    sendAccountCodeEmail,
     sendAppOtpEmail,
     sendAppAccessApprovedEmail,
     sendAppAccessRejectedEmail,

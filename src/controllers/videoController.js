@@ -1,6 +1,17 @@
 const { query, getClient } = require("../config/database");
 const { formatVideoEmbedUrl, detectVideoPlatform, getPublicUrl } = require("../utils/helpers");
 const { protectLesson } = require("../utils/lessonAccess");
+const {
+    resolveCourseAccess,
+    accessSummary,
+    sessionChannel,
+    getActiveCourseAccess,
+    getActiveBinding,
+    decideContentAccess,
+    deviceErrorBody,
+} = require("../utils/courseEntitlement");
+const { getPlaybackSource } = require("../utils/videoPlayback");
+const { bindAccessToDevice } = require("./deviceController");
 const { authenticate } = require("../middleware/auth");
 
 /**
@@ -44,17 +55,15 @@ const getCourseVideos = async (req, res, next) => {
         // If user is authenticated, check access and progress
         let videos = videosResult.rows;
         const isAdmin = req.user?.role === "admin";
+        let accessInfo = null;
 
         if (userId) {
-            // Check if user has access
-            const accessCheck = await query(
-                `SELECT * FROM course_access
-                 WHERE user_id = $1 AND course_id = $2 AND is_active = true
-                 AND CURRENT_TIMESTAMP BETWEEN access_start AND access_end`,
-                [userId, courseId]
-            );
-
-            const hasAccess = accessCheck.rows.length > 0;
+            // Owns the course? May its paid lessons play here (website with
+            // web_access, or the app on the purchase's device)?
+            const resolved = await resolveCourseAccess(query, req.user, courseId);
+            accessInfo = accessSummary(resolved);
+            const hasAccess = Boolean(resolved.access);
+            const canPlayHere = resolved.decision.allowed;
 
             // Get user progress
             const progressResult = await query(
@@ -85,7 +94,7 @@ const getCourseVideos = async (req, res, next) => {
                         is_unlocked: isUnlocked,
                         is_locked: !isUnlocked,
                     },
-                    { hasAccess, isAdmin }
+                    { hasAccess: canPlayHere, isAdmin }
                 );
             });
         } else {
@@ -105,6 +114,8 @@ const getCourseVideos = async (req, res, next) => {
             data: {
                 course: courseCheck.rows[0],
                 videos,
+                // Why paid lessons are or aren't playable here (null for visitors)
+                access: accessInfo,
             },
         });
     } catch (error) {
@@ -151,17 +162,15 @@ const getVideoById = async (req, res, next) => {
 
         // Check access if user is authenticated
         let hasAccess = false;
+        let canPlayHere = false;
+        let accessInfo = null;
         let isUnlocked = isFirstVideo; // First video is always unlocked for preview
 
         if (userId) {
-            const accessCheck = await query(
-                `SELECT * FROM course_access
-                 WHERE user_id = $1 AND course_id = $2 AND is_active = true
-                 AND CURRENT_TIMESTAMP BETWEEN access_start AND access_end`,
-                [userId, courseId]
-            );
-
-            hasAccess = accessCheck.rows.length > 0;
+            const resolved = await resolveCourseAccess(query, req.user, courseId);
+            accessInfo = accessSummary(resolved);
+            hasAccess = Boolean(resolved.access);
+            canPlayHere = resolved.decision.allowed;
 
             if (hasAccess) {
                 // Check if video is unlocked
@@ -186,10 +195,11 @@ const getVideoById = async (req, res, next) => {
                 {
                     ...video,
                     has_access: hasAccess,
+                    access: accessInfo,
                     is_unlocked: isUnlocked,
                     is_locked: !isUnlocked,
                 },
-                { hasAccess, isAdmin: req.user?.role === "admin" }
+                { hasAccess: canPlayHere, isAdmin: req.user?.role === "admin" }
             ),
         });
     } catch (error) {
@@ -524,7 +534,111 @@ const deleteVideo = async (req, res, next) => {
     }
 };
 
+/**
+ * Bind a purchase to this app device inside a transaction (row locked, so two
+ * first plays can't both bind). Returns the purchase's active binding after.
+ */
+const bindOnFirstPlay = async (req, access, channel) => {
+    const client = await getClient();
+    const run = client.query.bind(client);
+    try {
+        await client.query("BEGIN");
+        await run("SELECT id FROM course_access WHERE id = $1 FOR UPDATE", [access.id]);
+        const model = await run("SELECT device_model FROM user_sessions WHERE session_token = $1", [
+            req.user.sessionId,
+        ]);
+        await bindAccessToDevice(run, access, channel, model.rows[0]?.device_model || null);
+        await client.query("COMMIT");
+    } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        if (error.code !== "23505") throw error; // 23505: another request bound it first
+    } finally {
+        client.release();
+    }
+    return getActiveBinding(query, access.id);
+};
+
+/**
+ * POST /api/courses/:courseId/videos/:videoId/playback
+ *
+ * The check before every lesson play, on the website and in the app. The
+ * server decides from the session (website, or the app on a device), the
+ * purchase's app/web access and the device binding: never from what the
+ * client says about itself.
+ *
+ * Returns where to play the lesson. YouTube/Vimeo links can't be signed, so
+ * `signed` is false; a host with signed URLs plugs in at utils/videoPlayback.js.
+ */
+const authorizePlayback = async (req, res, next) => {
+    try {
+        const { courseId, videoId } = req.params;
+
+        const videoResult = await query(
+            `SELECT v.id, v.video_url, v.order_index
+             FROM videos v
+             JOIN courses c ON c.id = v.course_id
+             WHERE v.id = $1 AND v.course_id = $2 AND v.is_active = true AND c.is_active = true`,
+            [videoId, courseId]
+        );
+        if (videoResult.rows.length === 0) {
+            return res.status(404).json({ success: false, message: "Video not found" });
+        }
+        const video = videoResult.rows[0];
+
+        const channel = sessionChannel(req.user);
+        const access = await getActiveCourseAccess(query, req.user.id, courseId);
+        let binding =
+            access && channel.client === "app" ? await getActiveBinding(query, access.id) : null;
+
+        // First play in the app on a purchase with no device yet: this phone
+        // becomes its device (first device wins), as if it had activated
+        if (
+            channel.client === "app" &&
+            channel.deviceHeader === "match" &&
+            access?.app_access &&
+            !binding &&
+            video.order_index !== 0
+        ) {
+            binding = await bindOnFirstPlay(req, access, channel);
+        }
+
+        const decision = decideContentAccess({
+            isAdmin: req.user.role === "admin",
+            isPreview: video.order_index === 0,
+            access,
+            client: channel.client,
+            binding,
+            deviceIdHash: channel.deviceIdHash,
+            androidIdHash: channel.androidIdHash,
+            deviceHeader: channel.deviceHeader,
+        });
+
+        if (!decision.allowed) {
+            return res
+                .status(decision.status)
+                .json(deviceErrorBody(decision.code, decision.message, binding));
+        }
+
+        if (binding && channel.client === "app") {
+            query("UPDATE device_bindings SET last_seen_at = NOW() WHERE id = $1", [binding.id]).catch(
+                (err) => console.error("Failed to update device last_seen_at:", err.message)
+            );
+        }
+
+        res.json({
+            success: true,
+            data: {
+                video_id: video.id,
+                ...getPlaybackSource(video.video_url),
+            },
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
 module.exports = {
+    authorizePlayback,
     getCourseVideos,
     getVideoById,
     createVideo,

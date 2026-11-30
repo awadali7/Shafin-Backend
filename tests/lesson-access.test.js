@@ -35,12 +35,19 @@ const mockRes = () => {
 };
 const sentBody = (res) => res.json.mock.calls[0][0];
 
-// hasAccess controls what the course_access lookup returns; progress rows mark nothing unlocked
-const routeQueries = ({ hasAccess }) => {
+// hasAccess controls what the course_access lookup returns (webAccess: whether that
+// purchase includes website playback; existing purchases do); binding is the
+// purchase's device; progress rows mark nothing unlocked
+const routeQueries = ({ hasAccess, webAccess = true, binding = null }) => {
     query.mockImplementation(async (sql, params) => {
         if (/FROM course_access/.test(sql)) {
-            return { rows: hasAccess ? [{ id: 'a1', user_id: USER_ID, course_id: COURSE_ID }] : [] };
+            return {
+                rows: hasAccess
+                    ? [{ id: 'a1', user_id: USER_ID, course_id: COURSE_ID, app_access: true, web_access: webAccess }]
+                    : [],
+            };
         }
+        if (/FROM device_bindings/.test(sql)) return { rows: binding ? [binding] : [] };
         if (/FROM courses/.test(sql)) {
             return { rows: [{ id: COURSE_ID, name: 'ECU Programming', slug: 'ecu-programming' }] };
         }
@@ -157,5 +164,52 @@ describe('GET /api/users/courses/:courseId/progress', () => {
     test('enrolled user gets every URL', async () => {
         const videos = await progressFor({ hasAccess: true });
         videos.forEach((v, i) => expect(v.video_url).toBe(LESSONS[i].video_url));
+    });
+});
+
+describe('website vs Android app playback (app_access / web_access / device)', () => {
+    const appUser = (deviceIdHash) => ({
+        user: { id: USER_ID, role: 'student', session: { client: 'app', deviceIdHash, androidIdHash: null, deviceHeader: 'match' } },
+    });
+    const PHONE = 'a'.repeat(64);
+    const OTHER_PHONE = 'b'.repeat(64);
+    const boundTo = (hash) => ({ id: 'b1', device_id_hash: hash, android_id_hash: null, device_model: 'Pixel 8' });
+
+    const listWith = async (who, routes) => {
+        routeQueries(routes);
+        const res = mockRes();
+        await getCourseVideos({ params: { courseId: COURSE_ID }, ...who }, res, jest.fn());
+        return sentBody(res).data;
+    };
+
+    test('app-only purchase: the website gets the free lesson only, and is told why', async () => {
+        const data = await listWith(student, { hasAccess: true, webAccess: false });
+        expect(data.videos[0].video_url).toBe(LESSONS[0].video_url);
+        expectHidden(data.videos[1]);
+        expect(data.access).toMatchObject({ has_access: true, web_access: false, can_play_here: false, reason: 'WEB_ACCESS_REQUIRED' });
+    });
+
+    test('purchase with the website add-on plays on the website without any device', async () => {
+        const data = await listWith(student, { hasAccess: true, webAccess: true });
+        data.videos.forEach((v, i) => expect(v.video_url).toBe(LESSONS[i].video_url));
+        expect(data.access.can_play_here).toBe(true);
+    });
+
+    test('app session on the bound device gets every URL', async () => {
+        const data = await listWith(appUser(PHONE), { hasAccess: true, webAccess: false, binding: boundTo(PHONE) });
+        data.videos.forEach((v, i) => expect(v.video_url).toBe(LESSONS[i].video_url));
+        expect(data.access).toMatchObject({ client: 'app', device_activated: true, can_play_here: true });
+    });
+
+    test('app session on another device gets no paid URLs', async () => {
+        const data = await listWith(appUser(OTHER_PHONE), { hasAccess: true, binding: boundTo(PHONE) });
+        expectHidden(data.videos[1]);
+        expect(data.access.reason).toBe('DEVICE_MISMATCH');
+    });
+
+    test('app session before activation gets no paid URLs and is told to activate', async () => {
+        const data = await listWith(appUser(PHONE), { hasAccess: true, binding: null });
+        expectHidden(data.videos[2]);
+        expect(data.access.reason).toBe('NOT_ACTIVATED');
     });
 });

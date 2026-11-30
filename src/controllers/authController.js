@@ -6,8 +6,29 @@ const {
     sendWelcomeEmail,
     sendPasswordResetEmail,
     sendMultipleDeviceWarningEmail,
+    sendAccountCodeEmail,
 } = require("../config/email");
 const { createNotification } = require("./notificationController");
+const crypto = require("crypto");
+const { readAppDevice } = require("../utils/deviceIdentity");
+const { normalizePhone, findUserByPhone, maskEmail } = require("../utils/phone");
+const {
+    OTP_TTL_MINUTES,
+    OTP_RESEND_SECONDS,
+    OtpError,
+    issueOtp,
+    verifyOtp,
+    sendOtpError,
+} = require("../utils/otp");
+const { bindAppPurchasesOnLogin } = require("./deviceController");
+const { deviceErrorBody, DEVICE_MISMATCH_MESSAGE } = require("../utils/courseEntitlement");
+const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
+const {
+    RESET_TTL_HOURS,
+    hashToken,
+    issuePasswordToken,
+    endAllSessions,
+} = require("../utils/passwordTokens");
 
 /**
  * Helper function to extract device info from request
@@ -151,17 +172,20 @@ const getDeviceInfo = (req) => {
 };
 
 /**
- * Helper function to create a session
+ * Helper function to create a session.
+ * appDevice (from readAppDevice) marks an Android app session and records the
+ * device it logged in from; without it the session is a website session.
  */
-const createSession = async (userId, sessionToken, req) => {
+const createSession = async (userId, sessionToken, req, appDevice = null) => {
     const deviceInfo = getDeviceInfo(req);
     const ipAddress = req.ip || req.connection.remoteAddress || "unknown";
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 30); // 30 days expiry (matching refresh token)
 
     await query(
-        `INSERT INTO user_sessions (user_id, session_token, device_info, ip_address, user_agent, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
+        `INSERT INTO user_sessions (user_id, session_token, device_info, ip_address, user_agent, expires_at,
+                                    client, device_id_hash, android_id_hash, device_model)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
             userId,
             sessionToken,
@@ -169,6 +193,10 @@ const createSession = async (userId, sessionToken, req) => {
             ipAddress,
             deviceInfo.userAgent,
             expiresAt,
+            appDevice ? "app" : "web",
+            appDevice?.deviceIdHash || null,
+            appDevice?.androidIdHash || null,
+            appDevice?.deviceModel || null,
         ]
     );
 
@@ -176,11 +204,11 @@ const createSession = async (userId, sessionToken, req) => {
 };
 
 /**
- * Helper function to get active sessions for a user
+ * Helper function to get active sessions of one kind (web or app) for a user
  */
-const getActiveSessionsForUser = async (userId) => {
+const getActiveSessionsForUser = async (userId, client = "web") => {
     const result = await query(
-        `SELECT 
+        `SELECT
             id,
             session_token,
             device_info,
@@ -188,29 +216,32 @@ const getActiveSessionsForUser = async (userId) => {
             user_agent,
             last_activity,
             created_at
-         FROM user_sessions 
-         WHERE user_id = $1 
-         AND is_active = true 
+         FROM user_sessions
+         WHERE user_id = $1
+         AND client = $2
+         AND is_active = true
          AND expires_at > NOW()
          ORDER BY last_activity DESC`,
-        [userId]
+        [userId, client]
     );
     return result.rows;
 };
 
 /**
- * Helper function to invalidate all sessions for a user (except current one)
+ * End the user's other sessions of the same kind. One website session and one
+ * app session can be active together, so buying website access doesn't mean
+ * the app and the website keep logging each other out.
  */
-const invalidateOtherSessions = async (userId, currentSessionToken) => {
+const invalidateOtherSessions = async (userId, currentSessionToken, client = "web") => {
     const result = await query(
-        `UPDATE user_sessions 
-         SET is_active = false 
-         WHERE user_id = $1 AND session_token != $2 AND is_active = true
-         RETURNING 
+        `UPDATE user_sessions
+         SET is_active = false
+         WHERE user_id = $1 AND session_token != $2 AND client = $3 AND is_active = true
+         RETURNING
             device_info,
             ip_address,
             last_activity`,
-        [userId, currentSessionToken]
+        [userId, currentSessionToken, client]
     );
     return result.rows;
 };
@@ -220,15 +251,19 @@ const invalidateOtherSessions = async (userId, currentSessionToken) => {
  */
 const register = async (req, res, next) => {
     try {
-        const { email, password, first_name, last_name } = req.body;
+        const { password, first_name, last_name } = req.body;
+        const email = canonicalEmail(req.body.email);
+        if (!email) {
+            return res.status(400).json({
+                success: false,
+                message: "Please provide a valid email address",
+            });
+        }
 
-        // Check if user already exists
-        const existingUser = await query(
-            "SELECT id FROM users WHERE email = $1",
-            [email]
-        );
+        // Check if user already exists (canonical or as typed, see userEmail.js)
+        const existingUsers = await findUsersByEmail(query, req.body.email);
 
-        if (existingUser.rows.length > 0) {
+        if (existingUsers.length > 0) {
             return res.status(409).json({
                 success: false,
                 message: "User with this email already exists",
@@ -256,11 +291,13 @@ const register = async (req, res, next) => {
         const deviceInfo = getDeviceInfo(req);
         const ipAddress = req.ip || req.connection.remoteAddress || "unknown";
 
-        // Create session
-        await createSession(user.id, sessionToken, req);
+        // Create session (an app sign-up sends device_id: app session)
+        const appDevice = readAppDevice(req.body);
+        const sessionClient = appDevice ? "app" : "web";
+        await createSession(user.id, sessionToken, req, appDevice);
 
-        // Invalidate any existing sessions (single device login)
-        await invalidateOtherSessions(user.id, sessionToken);
+        // One session per kind (web / app)
+        await invalidateOtherSessions(user.id, sessionToken, sessionClient);
 
         // Update last login information in users table
         await query(
@@ -304,6 +341,8 @@ const register = async (req, res, next) => {
                 token,
                 refreshToken,
                 deviceInfo,
+                // "app" when the request sent device_id, else "web"
+                session_client: sessionClient,
             },
         });
     } catch (error) {
@@ -318,22 +357,31 @@ const login = async (req, res, next) => {
     try {
         const { email, password } = req.body;
 
-        // Find user
-        const result = await query(
-            "SELECT id, email, password_hash, first_name, last_name, role, is_active, user_type FROM users WHERE email = $1",
-            [email]
+        // Find user. Normally one row; an address saved un-normalized by the
+        // old admin form can also match, so use the row whose password fits.
+        const candidates = await findUsersByEmail(
+            query,
+            email,
+            "id, email, password_hash, first_name, last_name, role, is_active, user_type"
         );
 
-        if (result.rows.length === 0) {
+        let user = null;
+        for (const candidate of candidates) {
+            if (await bcrypt.compare(password, candidate.password_hash)) {
+                user = candidate;
+                break;
+            }
+        }
+
+        if (!user) {
             return res.status(401).json({
                 success: false,
                 message: "Invalid email or password",
             });
         }
 
-        const user = result.rows[0];
-
-        // Check if account is active
+        // Check if account is active (only after the password is proven, so
+        // this doesn't tell strangers which emails have accounts)
         if (!user.is_active) {
             return res.status(401).json({
                 success: false,
@@ -341,21 +389,36 @@ const login = async (req, res, next) => {
             });
         }
 
-        // Verify password
-        const isPasswordValid = await bcrypt.compare(
-            password,
-            user.password_hash
-        );
+        // App logins send device_id; they replace only the app session
+        const appDevice = readAppDevice(req.body);
+        const sessionClient = appDevice ? "app" : "web";
 
-        if (!isPasswordValid) {
-            return res.status(401).json({
-                success: false,
-                message: "Invalid email or password",
-            });
+        // App login: bind this user's not-yet-activated purchases to this phone
+        // (first device wins). If every course is held by another phone, refuse
+        // the login itself, before any session is created, so the phone that
+        // owns the courses stays logged in.
+        const devices = appDevice ? await bindAppPurchasesOnLogin(user.id, appDevice) : undefined;
+        if (devices && devices.refused.length > 0 && devices.bound.length === 0) {
+            const held = devices.refused[0];
+            return res.status(403).json(
+                deviceErrorBody(
+                    "DEVICE_MISMATCH",
+                    devices.refused.length === 1
+                        ? DEVICE_MISMATCH_MESSAGE
+                        : "Your courses are activated on another device. Contact support to change device.",
+                    { device_model: held.bound_device_model, bound_at: held.bound_at },
+                    {
+                        courses: devices.refused.map((r) => ({
+                            course_id: r.course_id,
+                            course_name: r.course_name,
+                        })),
+                    }
+                )
+            );
         }
 
-        // Check for existing active sessions before creating new one
-        const existingSessions = await getActiveSessionsForUser(user.id);
+        // Check for existing active sessions of this kind before creating new one
+        const existingSessions = await getActiveSessionsForUser(user.id, sessionClient);
         const hasMultipleDevices = existingSessions.length > 0;
 
         // Generate session token
@@ -366,12 +429,14 @@ const login = async (req, res, next) => {
         const ipAddress = req.ip || req.connection.remoteAddress || "unknown";
 
         // Create session
-        await createSession(user.id, sessionToken, req);
+        await createSession(user.id, sessionToken, req, appDevice);
 
-        // Invalidate any existing sessions (single device login)
+        // One session per kind: a new app login ends the old app session, a
+        // new website login the old website session
         const invalidatedSessions = await invalidateOtherSessions(
             user.id,
-            sessionToken
+            sessionToken,
+            sessionClient
         );
 
         // Update last login information in users table
@@ -442,6 +507,7 @@ const login = async (req, res, next) => {
             success: true,
             message: "Login successful",
             data: {
+                ...(devices ? { devices } : {}),
                 user: {
                     id: user.id,
                     email: user.email,
@@ -453,6 +519,8 @@ const login = async (req, res, next) => {
                 token,
                 refreshToken,
                 deviceInfo,
+                // "app" when the request sent device_id, else "web"
+                session_client: sessionClient,
             },
         });
     } catch (error) {
@@ -548,113 +616,423 @@ const refreshToken = async (req, res, next) => {
 /**
  * Request password reset
  */
+const FORGOT_PASSWORD_RESPONSE = {
+    success: true,
+    message:
+        "If an account exists with this email, a password reset link has been sent",
+};
+
 const forgotPassword = async (req, res, next) => {
     try {
-        const { email } = req.body;
-
-        // Find user
-        const result = await query(
-            "SELECT id, email, first_name, last_name FROM users WHERE email = $1",
-            [email]
+        // "link" (default, website) emails a reset link; "code" (app) emails a 6-digit code
+        const method = req.body.method === "code" ? "code" : "link";
+        const [user] = await findUsersByEmail(
+            query,
+            req.body.email,
+            "id, email, first_name, last_name, is_active"
         );
 
-        // Don't reveal if user exists or not (security best practice)
-        if (result.rows.length === 0) {
+        // Same answer whether or not the account exists (or is deactivated).
+        // For codes, an unknown email gets a random challenge id that never verifies.
+        if (!user || !user.is_active) {
+            return res.json(
+                method === "code"
+                    ? {
+                          ...FORGOT_PASSWORD_RESPONSE,
+                          data: {
+                              challenge_id: crypto.randomUUID(),
+                              expires_in_seconds: OTP_TTL_MINUTES * 60,
+                              resend_after_seconds: OTP_RESEND_SECONDS,
+                          },
+                      }
+                    : FORGOT_PASSWORD_RESPONSE
+            );
+        }
+
+        if (method === "code") {
+            const { challengeId, code } = await issueOtp(query, {
+                purpose: "reset_password",
+                destination: user.email,
+                userId: user.id,
+            });
+            // Not awaited, like the link: response time must not reveal the account
+            sendAccountCodeEmail(user.email, user.first_name, code, "reset_password", OTP_TTL_MINUTES)
+                .then((result) => {
+                    if (!result?.success) console.error("Reset code email not sent:", result?.error || result?.message);
+                })
+                .catch((err) => console.error("Failed to send reset code email:", err.message));
             return res.json({
-                success: true,
-                message:
-                    "If an account exists with this email, a password reset link has been sent",
+                ...FORGOT_PASSWORD_RESPONSE,
+                data: {
+                    challenge_id: challengeId,
+                    expires_in_seconds: OTP_TTL_MINUTES * 60,
+                    resend_after_seconds: OTP_RESEND_SECONDS,
+                },
             });
         }
 
-        const user = result.rows[0];
-
-        // Generate reset token
-        const resetToken = uuidv4();
-        const expiresAt = new Date();
-        expiresAt.setHours(expiresAt.getHours() + 1); // 1 hour expiry
-
-        // Delete old reset tokens for this user
-        await query("DELETE FROM password_resets WHERE user_id = $1", [
+        const resetToken = await issuePasswordToken(
+            query,
             user.id,
-        ]);
-
-        // Create new reset token
-        await query(
-            `INSERT INTO password_resets (user_id, token, expires_at)
-             VALUES ($1, $2, $3)`,
-            [user.id, resetToken, expiresAt]
+            RESET_TTL_HOURS
         );
 
-        // Send reset email
-        await sendPasswordResetEmail(
+        // Not awaited: waiting on the mail server would make this response
+        // slower for real accounts than for unknown emails.
+        sendPasswordResetEmail(
             user.email,
-            `${user.first_name} ${user.last_name}`,
-            resetToken
-        );
+            `${user.first_name || ""} ${user.last_name || ""}`.trim() ||
+                user.email,
+            resetToken,
+            "1 hour"
+        )
+            .then((result) => {
+                if (!result?.success) {
+                    console.error(
+                        "Password reset email not sent:",
+                        result?.error || result?.message
+                    );
+                }
+            })
+            .catch((err) =>
+                console.error("Failed to send password reset email:", err)
+            );
 
-        res.json({
-            success: true,
-            message:
-                "If an account exists with this email, a password reset link has been sent",
-        });
+        res.json(FORGOT_PASSWORD_RESPONSE);
     } catch (error) {
+        if (error instanceof OtpError) return sendOtpError(res, error);
         next(error);
     }
 };
 
 /**
- * Reset password with token
+ * Reset password with token (also used for the first password of an account
+ * an admin created). Single use; logs the user out everywhere.
  */
 const resetPassword = async (req, res, next) => {
-    try {
-        const { token, password } = req.body;
+    const { token, challenge_id: challengeId, code, password } = req.body;
 
-        if (!token || !password) {
-            return res.status(400).json({
-                success: false,
-                message: "Token and password are required",
-            });
+    // Reset by code: check it first (outside the transaction, so wrong tries
+    // are counted even though nothing else is written)
+    let userIdFromCode = null;
+    if (!token) {
+        try {
+            const otp = await verifyOtp(query, { challengeId, purpose: "reset_password", code });
+            userIdFromCode = otp.userId;
+        } catch (error) {
+            if (error instanceof OtpError) return sendOtpError(res, error);
+            return next(error);
+        }
+    }
+
+    const client = await getClient();
+    try {
+        await client.query("BEGIN");
+
+        let user_id = userIdFromCode;
+        if (token) {
+            // Only the token's hash is stored (utils/passwordTokens.js)
+            const resetResult = await client.query(
+                `SELECT pr.id, pr.user_id
+                 FROM password_resets pr
+                 JOIN users u ON pr.user_id = u.id
+                 WHERE pr.token_hash = $1
+                   AND pr.used = false
+                   AND pr.expires_at > NOW()
+                   AND u.is_active = true
+                 FOR UPDATE OF pr`,
+                [hashToken(token)]
+            );
+
+            if (resetResult.rows.length === 0) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    success: false,
+                    message:
+                        "This reset link is invalid or has expired. Please request a new one.",
+                });
+            }
+            user_id = resetResult.rows[0].user_id;
+        } else {
+            const active = await client.query(
+                "SELECT id FROM users WHERE id = $1 AND is_active = true",
+                [user_id]
+            );
+            if (active.rows.length === 0) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    success: false,
+                    message: "This code is invalid or has expired. Please request a new one.",
+                });
+            }
         }
 
-        // Find valid reset token
-        const resetResult = await query(
-            `SELECT pr.user_id, u.email, u.first_name, u.last_name
-             FROM password_resets pr
-             JOIN users u ON pr.user_id = u.id
-             WHERE pr.token = $1 AND pr.expires_at > NOW() AND pr.used = false`,
-            [token]
+        const password_hash = await bcrypt.hash(password, 12);
+
+        // A code or link sent to the email also proves the address is theirs
+        await client.query(
+            `UPDATE users
+             SET password_hash = $1, email_verified = true, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2`,
+            [password_hash, user_id]
         );
 
-        if (resetResult.rows.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid or expired reset token",
-            });
-        }
+        // Use up every outstanding link and code for this user
+        await client.query(
+            "UPDATE password_resets SET used = true WHERE user_id = $1",
+            [user_id]
+        );
+        await client.query(
+            "UPDATE user_otps SET consumed_at = NOW() WHERE user_id = $1 AND purpose = 'reset_password' AND consumed_at IS NULL",
+            [user_id]
+        );
 
-        const { user_id } = resetResult.rows[0];
+        await endAllSessions(client.query.bind(client), user_id);
 
-        // Hash new password
-        const saltRounds = 12;
-        const password_hash = await bcrypt.hash(password, saltRounds);
-
-        // Update password
-        await query("UPDATE users SET password_hash = $1 WHERE id = $2", [
-            password_hash,
-            user_id,
-        ]);
-
-        // Mark token as used
-        await query("UPDATE password_resets SET used = true WHERE token = $1", [
-            token,
-        ]);
+        await client.query("COMMIT");
 
         res.json({
             success: true,
-            message: "Password reset successfully",
+            message:
+                "Password reset successfully. Please log in with your new password.",
         });
     } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        next(error);
+    } finally {
+        client.release();
+    }
+};
+
+/**
+ * Open a session for a user and return the tokens (same shape as login).
+ */
+const openSession = async (req, user, appDevice) => {
+    const sessionClient = appDevice ? "app" : "web";
+    const sessionToken = uuidv4();
+    const deviceInfo = await createSession(user.id, sessionToken, req, appDevice);
+    await invalidateOtherSessions(user.id, sessionToken, sessionClient);
+
+    const ipAddress = req.ip || req.connection?.remoteAddress || "unknown";
+    await query(
+        `UPDATE users
+         SET last_login_at = CURRENT_TIMESTAMP, last_login_ip = $1, last_login_device = $2
+         WHERE id = $3`,
+        [ipAddress, JSON.stringify(deviceInfo), user.id]
+    );
+
+    return {
+        token: generateToken({ userId: user.id, email: user.email, sessionId: sessionToken }),
+        refreshToken: generateRefreshToken({ userId: user.id, sessionId: sessionToken }),
+        deviceInfo,
+        session_client: sessionClient,
+    };
+};
+
+const EMAIL_TAKEN = {
+    success: false,
+    code: "EMAIL_TAKEN",
+    message: 'An account with this email already exists. Log in, or use "Forgot password?" to reset it.',
+};
+const PHONE_TAKEN = {
+    success: false,
+    code: "PHONE_TAKEN",
+    message: "This mobile number is already used by another account. Log in, or use a different number.",
+};
+
+/**
+ * POST /api/auth/signup/start  { email, password, first_name, last_name, phone? }
+ * Step 1 of sign-up: checks the email and phone are free, then emails a
+ * 6-digit code. No account exists until the code is confirmed.
+ */
+const signupStart = async (req, res, next) => {
+    try {
+        const { password, first_name, last_name } = req.body;
+        const email = canonicalEmail(req.body.email);
+        const phone = req.body.phone ? normalizePhone(req.body.phone) : null;
+
+        if ((await findUsersByEmail(query, req.body.email)).length > 0) {
+            return res.status(409).json(EMAIL_TAKEN);
+        }
+        if (phone && (await findUserByPhone(query, phone))) {
+            return res.status(409).json(PHONE_TAKEN);
+        }
+
+        // Only the password's hash waits with the code, never the password
+        const password_hash = await bcrypt.hash(password, 12);
+        const { challengeId, code } = await issueOtp(query, {
+            purpose: "signup",
+            destination: email,
+            payload: { first_name, last_name, phone, password_hash },
+        });
+
+        const mail = await sendAccountCodeEmail(email, first_name, code, "signup", OTP_TTL_MINUTES);
+        if (!mail?.success) {
+            // Don't keep a code nobody received (and don't block a retry)
+            await query("DELETE FROM user_otps WHERE id = $1", [challengeId]);
+            return res.status(502).json({
+                success: false,
+                code: "EMAIL_NOT_SENT",
+                message: "We couldn't send the code to this email. Check the address and try again.",
+            });
+        }
+
+        res.status(202).json({
+            success: true,
+            message: `We sent a 6-digit code to ${maskEmail(email)}.`,
+            data: {
+                challenge_id: challengeId,
+                destination: maskEmail(email),
+                expires_in_seconds: OTP_TTL_MINUTES * 60,
+                resend_after_seconds: OTP_RESEND_SECONDS,
+            },
+        });
+    } catch (error) {
+        if (error instanceof OtpError) return sendOtpError(res, error);
+        next(error);
+    }
+};
+
+/**
+ * POST /api/auth/signup/verify  { challenge_id, code, device_id?, ... }
+ * Step 2: the right code creates the account (email verified) and logs in.
+ */
+const signupVerify = async (req, res, next) => {
+    try {
+        const otp = await verifyOtp(query, {
+            challengeId: req.body.challenge_id,
+            purpose: "signup",
+            code: req.body.code,
+        });
+        const { first_name, last_name, phone, password_hash } = otp.payload || {};
+        const email = otp.destination;
+
+        // Taken since the code was sent?
+        if ((await findUsersByEmail(query, email)).length > 0) {
+            return res.status(409).json(EMAIL_TAKEN);
+        }
+        if (phone && (await findUserByPhone(query, phone))) {
+            return res.status(409).json(PHONE_TAKEN);
+        }
+
+        let user;
+        try {
+            const created = await query(
+                `INSERT INTO users (email, password_hash, first_name, last_name, phone, email_verified)
+                 VALUES ($1, $2, $3, $4, $5, true)
+                 RETURNING id, email, first_name, last_name, role, user_type, phone, email_verified`,
+                [email, password_hash, first_name, last_name, phone || null]
+            );
+            user = created.rows[0];
+        } catch (error) {
+            // The database's unique email/phone indexes caught a race
+            if (error.code === "23505") {
+                return res.status(409).json({
+                    success: false,
+                    code: "ACCOUNT_EXISTS",
+                    message: "An account with this email or mobile number already exists. Please log in.",
+                });
+            }
+            throw error;
+        }
+
+        const session = await openSession(req, user, readAppDevice(req.body));
+
+        sendWelcomeEmail(user.email, `${user.first_name} ${user.last_name}`).catch((err) =>
+            console.error("Failed to send welcome email:", err.message)
+        );
+
+        res.status(201).json({
+            success: true,
+            message: "Account created",
+            data: { user, ...session },
+        });
+    } catch (error) {
+        if (error instanceof OtpError) return sendOtpError(res, error);
+        next(error);
+    }
+};
+
+/**
+ * POST /api/auth/verify-email/start (logged in)
+ * Emails a code to confirm the account's email. Accounts made before
+ * sign-up codes existed (or by the old /register) need this once before
+ * their next purchase.
+ */
+const verifyEmailStart = async (req, res, next) => {
+    try {
+        const result = await query(
+            "SELECT id, email, first_name, email_verified FROM users WHERE id = $1",
+            [req.user.id]
+        );
+        const user = result.rows[0];
+        if (user.email_verified) {
+            return res.json({
+                success: true,
+                message: "Your email is already verified.",
+                data: { already_verified: true },
+            });
+        }
+
+        const { challengeId, code } = await issueOtp(query, {
+            purpose: "verify_email",
+            destination: user.email,
+            userId: user.id,
+        });
+        const mail = await sendAccountCodeEmail(user.email, user.first_name, code, "verify_email", OTP_TTL_MINUTES);
+        if (!mail?.success) {
+            await query("DELETE FROM user_otps WHERE id = $1", [challengeId]);
+            return res.status(502).json({
+                success: false,
+                code: "EMAIL_NOT_SENT",
+                message: "We couldn't send the code right now. Please try again later.",
+            });
+        }
+
+        res.json({
+            success: true,
+            message: `We sent a 6-digit code to ${maskEmail(user.email)}.`,
+            data: {
+                challenge_id: challengeId,
+                destination: maskEmail(user.email),
+                expires_in_seconds: OTP_TTL_MINUTES * 60,
+                resend_after_seconds: OTP_RESEND_SECONDS,
+            },
+        });
+    } catch (error) {
+        if (error instanceof OtpError) return sendOtpError(res, error);
+        next(error);
+    }
+};
+
+/**
+ * POST /api/auth/verify-email/confirm (logged in)  { challenge_id, code }
+ */
+const verifyEmailConfirm = async (req, res, next) => {
+    try {
+        const otp = await verifyOtp(query, {
+            challengeId: req.body.challenge_id,
+            purpose: "verify_email",
+            code: req.body.code,
+            userId: req.user.id,
+        });
+        // Only if the email is still the one the code went to
+        const updated = await query(
+            `UPDATE users SET email_verified = true, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1 AND email = $2
+             RETURNING id`,
+            [req.user.id, otp.destination]
+        );
+        if (updated.rows.length === 0) {
+            return res.status(409).json({
+                success: false,
+                code: "EMAIL_CHANGED",
+                message: "Your email changed after the code was sent. Ask for a new code.",
+            });
+        }
+        res.json({ success: true, message: "Email verified.", data: { email_verified: true } });
+    } catch (error) {
+        if (error instanceof OtpError) return sendOtpError(res, error);
         next(error);
     }
 };
@@ -739,6 +1117,10 @@ const getActiveSessions = async (req, res, next) => {
 
 module.exports = {
     register,
+    signupStart,
+    signupVerify,
+    verifyEmailStart,
+    verifyEmailConfirm,
     login,
     refreshToken,
     forgotPassword,

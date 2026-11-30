@@ -1,5 +1,19 @@
 const { query, getClient } = require("../config/database");
-const { sendCourseAccessApprovedEmail } = require("../config/email");
+const {
+    sendCourseAccessApprovedEmail,
+    sendAccountSetupEmail,
+} = require("../config/email");
+const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
+const {
+    PricingError,
+    priceCourseCheckout,
+    priceWebAddonUpgrade,
+} = require("../utils/coursePricing");
+const {
+    SETUP_TTL_HOURS,
+    issuePasswordToken,
+    unusablePasswordHash,
+} = require("../utils/passwordTokens");
 const { generateSlug, normalizeImageUrl } = require("../utils/helpers");
 const path = require("path");
 const fs = require("fs");
@@ -17,6 +31,8 @@ const getAllCourses = async (req, res, next) => {
                 slug,
                 description,
                 price,
+                app_price,
+                web_addon_price,
                 cover_image,
                 icon_name,
                 is_featured,
@@ -54,6 +70,8 @@ const getFeaturedCourses = async (req, res, next) => {
                 slug,
                 description,
                 price,
+                app_price,
+                web_addon_price,
                 cover_image,
                 icon_name,
                 created_at,
@@ -87,7 +105,7 @@ const getCourseBySlug = async (req, res, next) => {
         const { slug } = req.params;
 
         const result = await query(
-            `SELECT id, name, slug, description, price, cover_image, icon_name, is_featured, created_at
+            `SELECT id, name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, is_featured, created_at
              FROM courses
              WHERE slug = $1 AND is_active = true
              LIMIT 1`,
@@ -125,11 +143,14 @@ const createCourse = async (req, res, next) => {
             name,
             slug,
             description,
-            price,
             icon_name,
             is_featured,
             cover_image: coverImageData,
         } = req.body;
+        // app_price is the course price now; older clients send `price`.
+        // courses.price is kept equal to app_price for course cards and old app builds.
+        const appPrice = Number(req.body.app_price ?? req.body.price ?? 0);
+        const webAddonPrice = normalizeAddonPrice(req.body.web_addon_price);
 
         // Handle cover image - supports multiple formats:
         // 1. File upload via multipart/form-data (req.file)
@@ -201,14 +222,15 @@ const createCourse = async (req, res, next) => {
         }
 
         const result = await query(
-            `INSERT INTO courses (name, slug, description, price, cover_image, icon_name, is_featured, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id, name, slug, description, price, cover_image, icon_name, is_featured, created_at`,
+            `INSERT INTO courses (name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, is_featured, created_by)
+             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)
+             RETURNING id, name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, is_featured, created_at`,
             [
                 name,
                 finalSlug,
                 description || null,
-                price || 0,
+                appPrice || 0,
+                webAddonPrice ?? null,
                 cover_image,
                 icon_name || null,
                 is_featured || false,
@@ -242,11 +264,12 @@ const updateCourse = async (req, res, next) => {
             name,
             slug,
             description,
-            price,
             icon_name,
             is_featured,
             cover_image,
         } = req.body;
+        // app_price wins; older clients send `price` (same meaning)
+        const appPrice = req.body.app_price ?? req.body.price;
 
         // Check if course exists
         const existingCourse = await query(
@@ -290,9 +313,15 @@ const updateCourse = async (req, res, next) => {
             updates.push(`description = $${paramCount++}`);
             values.push(description);
         }
-        if (price !== undefined) {
+        if (appPrice !== undefined) {
+            // price mirrors app_price (course cards, old app builds)
+            updates.push(`app_price = $${paramCount}`);
             updates.push(`price = $${paramCount++}`);
-            values.push(price);
+            values.push(Number(appPrice));
+        }
+        if (req.body.web_addon_price !== undefined) {
+            updates.push(`web_addon_price = $${paramCount++}`);
+            values.push(normalizeAddonPrice(req.body.web_addon_price));
         }
         if (icon_name !== undefined) {
             updates.push(`icon_name = $${paramCount++}`);
@@ -321,7 +350,7 @@ const updateCourse = async (req, res, next) => {
             `UPDATE courses 
              SET ${updates.join(", ")}
              WHERE id = $${paramCount}
-             RETURNING id, name, slug, description, price, cover_image, icon_name, created_at, updated_at`,
+             RETURNING id, name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, created_at, updated_at`,
             values
         );
 
@@ -378,6 +407,47 @@ const deleteCourse = async (req, res, next) => {
 };
 
 /**
+ * web_addon_price from a form/JSON body: '' or null = no website option.
+ */
+const normalizeAddonPrice = (value) => {
+    if (value === undefined) return undefined;
+    if (value === null || value === "") return null;
+    return Number(value);
+};
+
+/**
+ * Create the pending order + course_orders row for a checkout price
+ * (utils/coursePricing.js). Razorpay then charges orders.total.
+ */
+const createCourseOrder = async (client, userId, course, pricing) => {
+    const orderRes = await client.query(
+        `INSERT INTO orders (user_id, status, subtotal, shipping_cost, total)
+         VALUES ($1, 'pending', $2, 0, $2)
+         RETURNING id, status, total, created_at`,
+        [userId, pricing.total]
+    );
+    const order = orderRes.rows[0];
+
+    // course_orders links the order to the course and records what it paid for
+    await client.query(
+        `INSERT INTO course_orders (order_id, course_id, course_name, course_price,
+                                    kind, app_price, web_addon_price, includes_web_access)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+            order.id,
+            course.id,
+            course.name,
+            pricing.total,
+            pricing.kind,
+            pricing.app_price,
+            pricing.web_addon_price,
+            pricing.includes_web_access,
+        ]
+    );
+    return order;
+};
+
+/**
  * Purchase course - creates an order for course purchase
  * This is separate from shop/product orders
  * We store course_id in course_orders table to track which orders are for courses
@@ -392,7 +462,7 @@ const purchaseCourse = async (req, res, next) => {
 
         // Check if course exists and is active
         const courseRes = await client.query(
-            `SELECT id, name, price FROM courses WHERE id = $1 AND is_active = true`,
+            `SELECT id, name, price, app_price, web_addon_price FROM courses WHERE id = $1 AND is_active = true`,
             [courseId]
         );
 
@@ -405,18 +475,83 @@ const purchaseCourse = async (req, res, next) => {
         }
 
         const course = courseRes.rows[0];
-        const coursePrice = Number(course.price) || 0;
+        const includeWebAddon = req.body?.include_web_addon === true;
+        const addWebAccess = req.body?.add_web_access === true;
 
-        // FIRST: Check if user already has access to this course
-        // This should be checked BEFORE KYC/terms to avoid unnecessary redirects
+        // Does the user already own this course?
         const existingAccess = await client.query(
-            `SELECT id FROM course_access 
+            `SELECT id, web_access FROM course_access
              WHERE user_id = $1 AND course_id = $2 AND is_active = true
              AND (access_end IS NULL OR access_end > CURRENT_TIMESTAMP)`,
             [userId, courseId]
         );
+        const owned = existingAccess.rows[0] || null;
 
-        if (existingAccess.rows.length > 0) {
+        // Accounts verify their email (6-digit code) before buying. New sign-ups
+        // already have; older or admin-made accounts do it once.
+        const verifiedCheck = await client.query(
+            "SELECT email_verified FROM users WHERE id = $1",
+            [userId]
+        );
+        const emailVerified = verifiedCheck.rows[0]?.email_verified === true;
+        const refuseUnverified = async () => {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                success: false,
+                code: "EMAIL_NOT_VERIFIED",
+                requires_email_verification: true,
+                message: "Verify your email before buying. We'll send you a 6-digit code.",
+            });
+        };
+
+        // Website access bought later by someone who owns the app version
+        if (addWebAccess) {
+            if (!owned) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    success: false,
+                    code: "COURSE_NOT_OWNED",
+                    message: "Buy the course first: website access is an add-on to it.",
+                });
+            }
+            if (owned.web_access) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    success: false,
+                    code: "ALREADY_HAS_WEB_ACCESS",
+                    message: "You already have website access to this course.",
+                    already_purchased: true,
+                });
+            }
+
+            if (!emailVerified) return refuseUnverified();
+
+            const upgrade = priceWebAddonUpgrade(course);
+            if (Number(upgrade.total) === 0) {
+                // This course includes website playback free: no payment needed
+                await client.query(
+                    "UPDATE course_access SET web_access = true, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+                    [owned.id]
+                );
+                await client.query("COMMIT");
+                return res.json({
+                    success: true,
+                    message: "Website access added.",
+                    data: { web_access_granted: true },
+                });
+            }
+
+            const order = await createCourseOrder(client, userId, course, upgrade);
+            await client.query("COMMIT");
+            return res.status(201).json({
+                success: true,
+                data: { order_id: order.id, ...upgrade },
+            });
+        }
+
+        // FIRST: Check if user already has access to this course
+        // This should be checked BEFORE KYC/terms to avoid unnecessary redirects
+        if (owned) {
             await client.query("ROLLBACK");
             return res.status(400).json({
                 success: false,
@@ -424,6 +559,11 @@ const purchaseCourse = async (req, res, next) => {
                 already_purchased: true,
             });
         }
+
+        if (!emailVerified) return refuseUnverified();
+
+        // Total comes from the database prices, never from the client
+        const pricing = priceCourseCheckout(course, { includeWebAddon });
 
         // Check user type and course terms
         const userCheck = await client.query(
@@ -496,31 +636,7 @@ const purchaseCourse = async (req, res, next) => {
             }
         }
 
-        // Create order for course purchase
-        const orderRes = await client.query(
-            `INSERT INTO orders (
-                user_id,
-                status,
-                subtotal,
-                shipping_cost,
-                total
-             ) VALUES (
-                $1, 'pending', $2, 0, $2
-             )
-             RETURNING id, status, total, created_at`,
-            [userId, coursePrice]
-        );
-
-        const order = orderRes.rows[0];
-
-        // Store course purchase info in course_orders table
-        // This table links orders to courses (separate from product orders)
-        await client.query(
-            `INSERT INTO course_orders (order_id, course_id, course_name, course_price)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (order_id) DO UPDATE SET course_id = $2, course_name = $3, course_price = $4`,
-            [order.id, courseId, course.name, coursePrice]
-        );
+        const order = await createCourseOrder(client, userId, course, pricing);
 
         await client.query("COMMIT");
 
@@ -528,12 +644,20 @@ const purchaseCourse = async (req, res, next) => {
             success: true,
             data: {
                 order_id: order.id,
+                ...pricing,
             },
         });
     } catch (error) {
         try {
             await client.query("ROLLBACK");
         } catch {}
+        if (error instanceof PricingError) {
+            return res.status(400).json({
+                success: false,
+                code: error.code,
+                message: error.message,
+            });
+        }
         next(error);
     } finally {
         client.release();
@@ -542,20 +666,41 @@ const purchaseCourse = async (req, res, next) => {
 
 /**
  * Grant course access to a user (Admin only)
+ *
+ * Identify the user by user_id, or enroll by email: an email that belongs to
+ * an account is linked to it; an email with no account needs first_name and
+ * last_name, and the account is created here (they get an email to set their
+ * password). Never reports "already exists" for an email without a user.
  */
 const grantCourseAccess = async (req, res, next) => {
     const client = await getClient();
+    const run = client.query.bind(client);
     try {
         const { id: courseId } = req.params;
-        const { user_id, access_start, access_end } = req.body;
+        const { user_id, email: rawEmail, access_start, access_end } = req.body;
+        // New grants are app-only unless the admin also allows the website
+        const webAccess = req.body.web_access === true;
+        const firstName = String(req.body.first_name || "").trim();
+        const lastName = String(req.body.last_name || "").trim();
         const adminId = req.user.id;
 
         // Validate required fields
-        if (!user_id || !access_start || !access_end) {
-            client.release();
+        if ((!user_id && !rawEmail) || !access_start || !access_end) {
             return res.status(400).json({
                 success: false,
-                message: "user_id, access_start, and access_end are required",
+                message:
+                    "A user (or email), access_start and access_end are required",
+            });
+        }
+
+        if (
+            Number.isNaN(Date.parse(access_start)) ||
+            Number.isNaN(Date.parse(access_end)) ||
+            new Date(access_end) <= new Date(access_start)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Access end must be after access start",
             });
         }
 
@@ -577,44 +722,91 @@ const grantCourseAccess = async (req, res, next) => {
 
         const course = courseCheck.rows[0];
 
-        // Check if user exists
-        const userCheck = await client.query(
-            "SELECT id, email, first_name, last_name FROM users WHERE id = $1",
-            [user_id]
-        );
+        let user;
+        let userCreated = false;
 
-        if (userCheck.rows.length === 0) {
-            await client.query("ROLLBACK");
-            return res.status(404).json({
-                success: false,
-                message: "User not found",
-            });
+        if (user_id) {
+            const userCheck = await client.query(
+                "SELECT id, email, first_name, last_name FROM users WHERE id = $1",
+                [user_id]
+            );
+
+            if (userCheck.rows.length === 0) {
+                await client.query("ROLLBACK");
+                return res.status(404).json({
+                    success: false,
+                    message: "User not found",
+                });
+            }
+
+            user = userCheck.rows[0];
+        } else {
+            const email = canonicalEmail(rawEmail);
+            if (!email) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    success: false,
+                    message: "Please provide a valid email address",
+                });
+            }
+
+            // users is the only account store: link to it if it's there
+            const [found] = await findUsersByEmail(
+                run,
+                rawEmail,
+                "id, email, first_name, last_name"
+            );
+
+            if (found) {
+                user = found;
+            } else {
+                if (!firstName || !lastName) {
+                    await client.query("ROLLBACK");
+                    return res.status(404).json({
+                        success: false,
+                        code: "USER_NOT_FOUND",
+                        message:
+                            "No account uses this email yet. Enter the person's first and last name to create one.",
+                    });
+                }
+
+                const created = await client.query(
+                    `INSERT INTO users (email, password_hash, first_name, last_name, role, email_verified)
+                     VALUES ($1, $2, $3, $4, 'user', false)
+                     RETURNING id, email, first_name, last_name`,
+                    [email, await unusablePasswordHash(), firstName, lastName]
+                );
+                user = created.rows[0];
+                userCreated = true;
+            }
         }
 
-        const user = userCheck.rows[0];
-
-        // Check if user already has active access
+        // Already has access that hasn't ended (current or starting later):
+        // same rule revokeCourseAccess uses, so a second grant can't add a
+        // duplicate row for a future-dated period
         const existingAccess = await client.query(
-            `SELECT id FROM course_access 
+            `SELECT id FROM course_access
              WHERE user_id = $1 AND course_id = $2 AND is_active = true
-             AND CURRENT_TIMESTAMP BETWEEN access_start AND access_end`,
-            [user_id, courseId]
+             AND access_end > CURRENT_TIMESTAMP`,
+            [user.id, courseId]
         );
 
         if (existingAccess.rows.length > 0) {
             await client.query("ROLLBACK");
             return res.status(400).json({
                 success: false,
-                message: "User already has active access to this course",
+                code: "ALREADY_HAS_ACCESS",
+                message: `${user.email} already has current or upcoming access to this course. Remove it first to change the dates.`,
             });
         }
 
         // Create course access (without request_id since it's direct grant)
         const accessResult = await client.query(
-            `INSERT INTO course_access (user_id, course_id, request_id, access_start, access_end, granted_by)
-             VALUES ($1, $2, NULL, $3, $4, $5)
-             RETURNING id, access_start, access_end`,
-            [user_id, courseId, access_start, access_end, adminId]
+            `INSERT INTO course_access (user_id, course_id, request_id, access_start, access_end, granted_by,
+                                        app_access, web_access)
+             VALUES ($1, $2, NULL, $3, $4, $5, true, $6)
+             RETURNING id, access_start, access_end, app_access, web_access`,
+            [user.id, courseId, access_start, access_end, adminId, webAccess]
         );
 
         // Unlock all videos for the course
@@ -625,15 +817,24 @@ const grantCourseAccess = async (req, res, next) => {
              WHERE v.course_id = $2 AND v.is_active = true
              ON CONFLICT (user_id, video_id) 
              DO UPDATE SET is_unlocked = true, unlocked_at = CURRENT_TIMESTAMP`,
-            [user_id, courseId]
+            [user.id, courseId]
         );
 
+        // New account: a link to set their password (only the hash is stored)
+        const setupToken = userCreated
+            ? await issuePasswordToken(run, user.id, SETUP_TTL_HOURS)
+            : null;
+
         await client.query("COMMIT");
+
+        const userName =
+            `${user.first_name || ""} ${user.last_name || ""}`.trim() ||
+            user.email;
 
         // Create notification for user
         const { createNotification } = require("./notificationController");
         createNotification(
-            user_id,
+            user.id,
             "course_access_granted",
             "Course Access Granted! 🎉",
             `You have been granted access to "${course.name}". You can now access all course content.`,
@@ -645,24 +846,64 @@ const grantCourseAccess = async (req, res, next) => {
             }
         ).catch((err) => console.error("Failed to create notification:", err));
 
-        sendCourseAccessApprovedEmail(
-            user.email,
-            `${user.first_name || ""} ${user.last_name || ""}`.trim() ||
+        let setupEmailSent = null;
+        if (userCreated) {
+            // One email for a new account: set your password + the course
+            const mail = await sendAccountSetupEmail(
                 user.email,
-            course.name,
-            access_start,
-            access_end
-        ).catch((err) =>
-            console.error("Failed to send course access approval email:", err)
-        );
+                userName,
+                setupToken,
+                course.name,
+                "3 days"
+            );
+            setupEmailSent = Boolean(mail?.success);
+        } else {
+            sendCourseAccessApprovedEmail(
+                user.email,
+                userName,
+                course.name,
+                access_start,
+                access_end
+            ).catch((err) =>
+                console.error(
+                    "Failed to send course access approval email:",
+                    err
+                )
+            );
+        }
+
+        let message = "Course access granted successfully";
+        if (userCreated) {
+            message = setupEmailSent
+                ? `Account created for ${user.email} and course access granted. They were emailed a link to set their password.`
+                : `Account created for ${user.email} and course access granted, but the set-password email could not be sent. Use "Send password reset link" on this user in the Users tab.`;
+        }
 
         res.json({
             success: true,
-            message: "Course access granted successfully",
-            data: accessResult.rows[0],
+            message,
+            data: {
+                ...accessResult.rows[0],
+                user: {
+                    id: user.id,
+                    email: user.email,
+                    first_name: user.first_name,
+                    last_name: user.last_name,
+                },
+                user_created: userCreated,
+                setup_email_sent: setupEmailSent,
+            },
         });
     } catch (error) {
-        await client.query("ROLLBACK");
+        await client.query("ROLLBACK").catch(() => {});
+        // Same email enrolled by two admins at the same moment
+        if (error.code === "23505") {
+            return res.status(409).json({
+                success: false,
+                message:
+                    "That email was registered a moment ago. Please try again to link it.",
+            });
+        }
         next(error);
     } finally {
         client.release();

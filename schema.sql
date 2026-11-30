@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+-- Emails are stored in canonical form (backend/src/utils/userEmail.js); the unique
+-- index idx_users_email_normalized is created with the accounts section at the end
 CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
 CREATE INDEX IF NOT EXISTS idx_users_user_type ON users(user_type);
 CREATE INDEX IF NOT EXISTS idx_users_terms_accepted ON users(terms_accepted_at);
@@ -140,11 +142,14 @@ CREATE INDEX IF NOT EXISTS idx_video_progress_unlocked ON video_progress(user_id
 CREATE TABLE IF NOT EXISTS password_resets (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    token VARCHAR(255) UNIQUE NOT NULL,
+    token VARCHAR(255) UNIQUE, -- legacy plain-text token, no longer written
+    token_hash VARCHAR(64), -- SHA-256 of the emailed token (utils/passwordTokens.js)
     expires_at TIMESTAMP NOT NULL,
     used BOOLEAN DEFAULT false,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_password_resets_token_hash ON password_resets(token_hash);
+CREATE INDEX IF NOT EXISTS idx_password_resets_user_id ON password_resets(user_id);
 
 CREATE INDEX IF NOT EXISTS idx_password_resets_token ON password_resets(token);
 CREATE INDEX IF NOT EXISTS idx_password_resets_user_id ON password_resets(user_id);
@@ -665,3 +670,165 @@ CREATE TABLE IF NOT EXISTS site_settings (
     description TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- ===========================================================================
+-- Android app purchase + optional website add-on + one-device lock
+-- (same statements as migrations/course_app_access_device_lock.sql; on a fresh
+-- database the backfills are no-ops and new rows default to app-only)
+-- ===========================================================================
+-- 1. Course prices -----------------------------------------------------------
+-- app_price: the Android app version (required). courses.price is kept as a
+-- copy of app_price so course cards and older app builds keep working.
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS app_price NUMERIC(10,2);
+UPDATE courses SET app_price = price WHERE app_price IS NULL;
+ALTER TABLE courses ALTER COLUMN app_price SET DEFAULT 0;
+ALTER TABLE courses ALTER COLUMN app_price SET NOT NULL;
+
+-- web_addon_price: NULL = no website option; 0 = website included free;
+-- > 0 = optional add-on at checkout
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS web_addon_price NUMERIC(10,2);
+
+ALTER TABLE courses DROP CONSTRAINT IF EXISTS courses_app_price_nonnegative;
+ALTER TABLE courses ADD CONSTRAINT courses_app_price_nonnegative CHECK (app_price >= 0);
+ALTER TABLE courses DROP CONSTRAINT IF EXISTS courses_web_addon_price_nonnegative;
+ALTER TABLE courses ADD CONSTRAINT courses_web_addon_price_nonnegative
+    CHECK (web_addon_price IS NULL OR web_addon_price >= 0);
+
+-- 2. Entitlements on the purchase ---------------------------------------------
+-- ADD COLUMN ... DEFAULT true fills every existing row with true; the default
+-- then changes so new grants are app-only unless website access is bought/given.
+ALTER TABLE course_access ADD COLUMN IF NOT EXISTS app_access BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE course_access ADD COLUMN IF NOT EXISTS web_access BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE course_access ALTER COLUMN web_access SET DEFAULT false;
+
+-- 3. What each course order paid for -------------------------------------------
+-- kind 'course' = the course (+ optional add-on); 'web_addon' = website access
+-- bought later by someone who already owns the app version.
+ALTER TABLE course_orders ADD COLUMN IF NOT EXISTS kind VARCHAR(20) NOT NULL DEFAULT 'course';
+ALTER TABLE course_orders ADD COLUMN IF NOT EXISTS app_price NUMERIC(10,2);
+ALTER TABLE course_orders ADD COLUMN IF NOT EXISTS web_addon_price NUMERIC(10,2) NOT NULL DEFAULT 0;
+-- Existing orders were website purchases, so they included website access
+ALTER TABLE course_orders ADD COLUMN IF NOT EXISTS includes_web_access BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE course_orders ALTER COLUMN includes_web_access SET DEFAULT false;
+UPDATE course_orders SET app_price = course_price WHERE app_price IS NULL;
+
+ALTER TABLE course_orders DROP CONSTRAINT IF EXISTS course_orders_kind_check;
+ALTER TABLE course_orders ADD CONSTRAINT course_orders_kind_check
+    CHECK (kind IN ('course', 'web_addon'));
+
+-- 4. One device per purchase (history kept) ---------------------------------------
+-- One active row per purchase. A reset ends the row (who, when, why); a new
+-- device then gets a new row. Resets per year = ended rows with
+-- end_reason = 'admin_reset' in the last 12 months.
+CREATE TABLE IF NOT EXISTS device_bindings (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    course_access_id UUID NOT NULL REFERENCES course_access(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id_hash VARCHAR(64) NOT NULL,   -- SHA-256 of the app's device UUID
+    android_id_hash VARCHAR(64),           -- SHA-256 of ANDROID_ID, if the app sent it
+    device_model VARCHAR(150),
+    bound_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    ended_at TIMESTAMPTZ,
+    ended_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    end_reason VARCHAR(30),                -- 'admin_reset' | 'same_phone_reinstall'
+    end_note TEXT,
+    limit_overridden BOOLEAN NOT NULL DEFAULT false,
+    CONSTRAINT device_bindings_end_reason_check
+        CHECK (end_reason IS NULL OR end_reason IN ('admin_reset', 'same_phone_reinstall'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_device_bindings_one_active
+    ON device_bindings (course_access_id) WHERE is_active;
+CREATE INDEX IF NOT EXISTS idx_device_bindings_user ON device_bindings (user_id);
+CREATE INDEX IF NOT EXISTS idx_device_bindings_resets
+    ON device_bindings (course_access_id, ended_at) WHERE end_reason = 'admin_reset';
+
+-- 5. Sessions know whether they are the website or the app -------------------------
+-- One website session + one app session per account (a new login replaces only
+-- the same kind). App sessions carry the device they logged in from.
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS client VARCHAR(10) NOT NULL DEFAULT 'web';
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS device_id_hash VARCHAR(64);
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS android_id_hash VARCHAR(64);
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS device_model VARCHAR(150);
+ALTER TABLE user_sessions DROP CONSTRAINT IF EXISTS user_sessions_client_check;
+ALTER TABLE user_sessions ADD CONSTRAINT user_sessions_client_check CHECK (client IN ('web', 'app'));
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_client
+    ON user_sessions (user_id, client) WHERE is_active;
+
+-- 6. Admin-editable reset limit (Admin -> Settings) --------------------------------
+INSERT INTO site_settings (setting_key, setting_value, setting_type, description)
+VALUES (
+    'course_device_resets_per_year',
+    '2',
+    'text',
+    'How many times an admin can reset the app device of one course purchase in 12 months. 0 = no limit.'
+)
+ON CONFLICT (setting_key) DO NOTHING;
+
+-- ===========================================================================
+-- Accounts: one per email and per phone, sign-up / verify / reset codes
+-- (same statements as migrations/user_accounts_email_phone_otp.sql)
+-- ===========================================================================
+-- 1. One account per email (case-insensitive, trimmed) -------------------------
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_normalized
+    ON users (LOWER(TRIM(email)));
+
+-- 2. Optional phone, one account per phone -------------------------------------
+-- Stored normalized as E.164 (+919876543210) by the server. Verified by SMS
+-- code once an SMS provider is set up; until then phone_verified stays false.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(16);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_verified BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_phone_format;
+ALTER TABLE users ADD CONSTRAINT users_phone_format
+    CHECK (phone IS NULL OR phone ~ '^\+[1-9][0-9]{7,14}$');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique
+    ON users (phone) WHERE phone IS NOT NULL;
+
+-- 3. One-time codes (sign-up, email verification, password reset) -------------------
+-- Only a bcrypt hash of each code is stored. A pending sign-up keeps the
+-- details in `payload` (names, phone, bcrypt password hash - never the
+-- password) until the code is confirmed; the account is created then.
+CREATE TABLE IF NOT EXISTS user_otps (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    purpose VARCHAR(20) NOT NULL
+        CHECK (purpose IN ('signup', 'verify_email', 'reset_password')),
+    channel VARCHAR(10) NOT NULL DEFAULT 'email'
+        CHECK (channel IN ('email', 'sms')),
+    destination VARCHAR(255) NOT NULL,     -- canonical email (or E.164 phone for SMS)
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    code_hash VARCHAR(100) NOT NULL,
+    payload JSONB,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    consumed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_user_otps_pending
+    ON user_otps (destination, purpose, created_at DESC) WHERE consumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_user_otps_user ON user_otps (user_id);
+
+-- ===========================================================================
+-- Course completion certificates (same as migrations/course_certificates.sql)
+-- ===========================================================================
+CREATE TABLE IF NOT EXISTS course_certificates (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    -- Random and unguessable (e.g. DT-7K4Q-M2XP-9C), so nobody can walk
+    -- through IDs to collect students' names. Printed and in the QR link.
+    verification_id VARCHAR(20) NOT NULL UNIQUE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- Kept if the course is ever removed: the certificate stays checkable
+    course_id UUID REFERENCES courses(id) ON DELETE SET NULL,
+    -- What the certificate says, frozen when it was issued
+    student_name VARCHAR(255) NOT NULL,
+    course_title VARCHAR(255) NOT NULL,
+    lesson_count INTEGER NOT NULL,
+    issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    revoked_at TIMESTAMPTZ,
+    revoked_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    revoke_reason TEXT,
+    CONSTRAINT course_certificates_one_per_course UNIQUE (user_id, course_id),
+    CONSTRAINT course_certificates_id_format
+        CHECK (verification_id ~ '^DT-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{2}$')
+);
+CREATE INDEX IF NOT EXISTS idx_course_certificates_user ON course_certificates (user_id);

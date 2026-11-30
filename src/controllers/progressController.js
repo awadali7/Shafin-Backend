@@ -1,4 +1,5 @@
 const { query, getClient } = require("../config/database");
+const { issueCertificate, verifyUrl } = require("../utils/certificates");
 
 /**
  * Mark video as watched
@@ -69,9 +70,28 @@ const markVideoWatched = async (req, res, next) => {
             );
         }
 
+        // Last lesson of a course they own: issue the certificate now (best
+        // effort: the watch is recorded either way)
+        let certificate = null;
+        if (accessCheck.rows.length > 0) {
+            try {
+                const result = await issueCertificate(query, userId, video.course_id);
+                if (result.status === "issued" || result.status === "existing") {
+                    certificate = {
+                        verification_id: result.certificate.verification_id,
+                        verify_url: verifyUrl(result.certificate.verification_id),
+                        newly_issued: result.status === "issued",
+                    };
+                }
+            } catch (err) {
+                console.error("Certificate issue after watch failed:", err.message);
+            }
+        }
+
         res.json({
             success: true,
             message: "Video marked as watched",
+            ...(certificate ? { data: { certificate } } : {}),
         });
     } catch (error) {
         next(error);

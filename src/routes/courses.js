@@ -1,13 +1,38 @@
 const express = require("express");
+const rateLimit = require("express-rate-limit");
 const router = express.Router();
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
 const { v4: uuidv4 } = require("uuid");
 const courseController = require("../controllers/courseController");
+const deviceController = require("../controllers/deviceController");
 const { authenticate, isAdmin } = require("../middleware/auth");
-const { createCourseValidation } = require("../utils/validators");
+const {
+    createCourseValidation,
+    updateCourseValidation,
+    purchaseCourseValidation,
+    courseIdParamValidation,
+    grantCourseAccessValidation,
+} = require("../utils/validators");
 const validate = require("../middleware/validate");
+
+// Keyed by the logged-in user (these routes run after authenticate), so
+// carrier NAT sharing one IP doesn't lock out other customers.
+const perUserLimiter = (limit, windowMinutes = 15) =>
+    rateLimit({
+        windowMs: windowMinutes * 60 * 1000,
+        limit,
+        standardHeaders: "draft-7",
+        legacyHeaders: false,
+        validate: { trustProxy: false },
+        keyGenerator: (req) => (req.user?.id ? `user:${req.user.id}` : req.ip),
+        message: {
+            success: false,
+            code: "RATE_LIMITED",
+            message: "Too many attempts. Please try again later.",
+        },
+    });
 
 // Ensure upload directory exists
 const imagesDir = path.join(__dirname, "../../uploads/images");
@@ -109,19 +134,42 @@ router.put(
     authenticate,
     isAdmin,
     jsonParser, // Parse JSON body for course updates
+    updateCourseValidation,
+    validate,
     courseController.updateCourse
 );
 router.delete("/:id", authenticate, isAdmin, courseController.deleteCourse);
 
-// Course purchase route (authenticated users)
-router.post("/:id/purchase", authenticate, courseController.purchaseCourse);
+// Course purchase (authenticated users): { include_web_addon } buys the course
+// (+ optional website add-on); { add_web_access } adds website access later
+router.post(
+    "/:id/purchase",
+    authenticate,
+    express.json(),
+    purchaseCourseValidation,
+    validate,
+    courseController.purchaseCourse
+);
 
-// Grant course access (Admin only)
+// Android app: bind this purchase to the device the app session logged in from
+router.post(
+    "/:id/activate",
+    authenticate,
+    perUserLimiter(10),
+    express.json(),
+    courseIdParamValidation,
+    validate,
+    deviceController.activateCourse
+);
+
+// Grant course access (Admin only): by user_id, or enroll by email
 router.post(
     "/:id/grant-access",
     authenticate,
     isAdmin,
     express.json(),
+    grantCourseAccessValidation,
+    validate,
     courseController.grantCourseAccess
 );
 

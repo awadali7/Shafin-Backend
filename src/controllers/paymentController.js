@@ -3,6 +3,10 @@ const { getClient } = require("../config/database");
 const { getRazorpayClient } = require("../config/razorpay");
 const { createNotification } = require("./notificationController");
 const {
+    grantPaidCourseOrder,
+    courseGrantNotification,
+} = require("../utils/courseGrant");
+const {
     sendCoursePurchaseSuccessEmail,
     sendProductExtraInfoEmail,
 } = require("../config/email");
@@ -347,68 +351,21 @@ const verifyRazorpayPayment = async (req, res, next) => {
 
         // Grant entitlements based on order type
         // Check if this is a course order or product order
-        const courseOrderCheck = await client.query(
-            `SELECT course_id FROM course_orders WHERE order_id = $1`,
-            [order.id]
-        );
+        const courseGrant = await grantPaidCourseOrder(client, order, {
+            grantedBy: req.user.id,
+        });
 
-        if (courseOrderCheck.rows.length > 0) {
-            // This is a course order - grant course access
-            const courseId = courseOrderCheck.rows[0].course_id;
-
-            // Get course name for notification
-            const courseRes = await client.query(
-                `SELECT name FROM courses WHERE id = $1`,
-                [courseId]
-            );
-            const courseName = courseRes.rows[0]?.name || "Course";
-
-            // Grant course access (lifetime access - set access_end far in future, 100 years)
-            const accessEnd = new Date();
-            accessEnd.setFullYear(accessEnd.getFullYear() + 100);
-
-            // Check if course access already exists
-            const existingAccess = await client.query(
-                `SELECT id FROM course_access WHERE user_id = $1 AND course_id = $2`,
-                [order.user_id, courseId]
-            );
-
-            if (existingAccess.rows.length === 0) {
-                await client.query(
-                    `INSERT INTO course_access (user_id, course_id, access_start, access_end, is_active, granted_by)
-                     VALUES ($1, $2, CURRENT_TIMESTAMP, $3, true, $4)`,
-                    [order.user_id, courseId, accessEnd, req.user.id]
-                );
-            } else {
-                // Update existing access to be active
-                await client.query(
-                    `UPDATE course_access 
-                     SET is_active = true, 
-                         access_end = $1,
-                         granted_by = $2,
-                         updated_at = CURRENT_TIMESTAMP
-                     WHERE user_id = $3 AND course_id = $4`,
-                    [accessEnd, req.user.id, order.user_id, courseId]
-                );
-            }
-
-            // Unlock all videos for the course
-            await client.query(
-                `INSERT INTO video_progress (user_id, video_id, course_id, is_unlocked, unlocked_at)
-                 SELECT $1, v.id, $2, true, CURRENT_TIMESTAMP
-                 FROM videos v
-                 WHERE v.course_id = $2 AND v.is_active = true
-                 ON CONFLICT (user_id, video_id) 
-                 DO UPDATE SET is_unlocked = true, unlocked_at = CURRENT_TIMESTAMP`,
-                [order.user_id, courseId]
-            );
+        if (courseGrant) {
+            // Course order: access granted by grantPaidCourseOrder (utils/courseGrant.js)
+            const { courseId, courseName, accessEnd } = courseGrant;
+            const grantText = courseGrantNotification(courseGrant);
 
             // Create notification for course purchase success
             createNotification(
                 order.user_id,
                 "course_access_granted",
-                "Course Purchased Successfully! 🎉",
-                `Your payment for "${courseName}" has been confirmed. You now have lifetime access to all course content.`,
+                grantText.title,
+                grantText.message,
                 {
                     course_id: courseId,
                     course_name: courseName,
@@ -623,66 +580,21 @@ const razorpayWebhook = async (req, res, next) => {
                 }
 
                 // Grant entitlements based on order type
-                const courseOrderCheck = await client.query(
-                    `SELECT course_id FROM course_orders WHERE order_id = $1`,
-                    [order.id]
-                );
+                const courseGrant = await grantPaidCourseOrder(client, order, {
+                    grantedBy: null,
+                });
 
-                if (courseOrderCheck.rows.length > 0) {
-                    // This is a course order - grant course access
-                    const courseId = courseOrderCheck.rows[0].course_id;
-
-                    // Get course name for notification
-                    const courseRes = await client.query(
-                        `SELECT name FROM courses WHERE id = $1`,
-                        [courseId]
-                    );
-                    const courseName = courseRes.rows[0]?.name || "Course";
-
-                    // Grant course access (lifetime access - set access_end far in future, 100 years)
-                    const accessEnd = new Date();
-                    accessEnd.setFullYear(accessEnd.getFullYear() + 100);
-
-                    // Check if course access already exists
-                    const existingAccess = await client.query(
-                        `SELECT id FROM course_access WHERE user_id = $1 AND course_id = $2`,
-                        [order.user_id, courseId]
-                    );
-
-                    if (existingAccess.rows.length === 0) {
-                        await client.query(
-                            `INSERT INTO course_access (user_id, course_id, access_start, access_end, is_active, granted_by)
-                             VALUES ($1, $2, CURRENT_TIMESTAMP, $3, true, NULL)`,
-                            [order.user_id, courseId, accessEnd]
-                        );
-                    } else {
-                        await client.query(
-                            `UPDATE course_access 
-                             SET is_active = true, 
-                                 access_end = $1,
-                                 updated_at = CURRENT_TIMESTAMP
-                             WHERE user_id = $2 AND course_id = $3`,
-                            [accessEnd, order.user_id, courseId]
-                        );
-                    }
-
-                    // Unlock all videos for the course
-                    await client.query(
-                        `INSERT INTO video_progress (user_id, video_id, course_id, is_unlocked, unlocked_at)
-                         SELECT $1, v.id, $2, true, CURRENT_TIMESTAMP
-                         FROM videos v
-                         WHERE v.course_id = $2 AND v.is_active = true
-                         ON CONFLICT (user_id, video_id) 
-                         DO UPDATE SET is_unlocked = true, unlocked_at = CURRENT_TIMESTAMP`,
-                        [order.user_id, courseId]
-                    );
+                if (courseGrant) {
+                    // Course order: access granted by grantPaidCourseOrder (utils/courseGrant.js)
+                    const { courseId, courseName, accessEnd } = courseGrant;
+                    const grantText = courseGrantNotification(courseGrant);
 
                     // Create notification for course purchase success (from webhook)
                     createNotification(
                         order.user_id,
                         "course_access_granted",
-                        "Course Purchased Successfully! 🎉",
-                        `Your payment for "${courseName}" has been confirmed. You now have lifetime access to all course content.`,
+                        grantText.title,
+                        grantText.message,
                         {
                             course_id: courseId,
                             course_name: courseName,

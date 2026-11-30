@@ -1,13 +1,91 @@
 const { body, param } = require("express-validator");
+const { DEVICE_ID_PATTERN, ANDROID_ID_PATTERN } = require("./deviceIdentity");
+const { normalizePhone } = require("./phone");
+
+/**
+ * Optional mobile number; stored normalized (+919876543210) by the controller.
+ * Empty = no phone.
+ */
+const optionalPhoneRule = (field = "phone") =>
+    body(field)
+        .optional({ values: "falsy" })
+        .custom((value) => {
+            if (normalizePhone(value)) return true;
+            throw new Error("Enter a valid mobile number (10 digits, or with country code)");
+        });
+
+const otpCodeRules = () => [
+    body("challenge_id").isUUID().withMessage("This code request is invalid. Ask for a new code."),
+    body("code")
+        .isString()
+        .withMessage("Enter the 6-digit code from the email")
+        .bail()
+        .trim()
+        .matches(/^\d{6}$/)
+        .withMessage("Enter the 6-digit code from the email"),
+];
+
+/**
+ * Optional device fields sent by the Android Courses app on login/register.
+ * Present = app session for that device; absent = website session.
+ */
+const appDeviceRules = () => [
+    body("device_id")
+        .optional({ values: "falsy" })
+        .isString()
+        .withMessage("Invalid device ID")
+        .bail()
+        .trim()
+        .matches(DEVICE_ID_PATTERN)
+        .withMessage("Invalid device ID"),
+    body("android_id")
+        .optional({ values: "falsy" })
+        .isString()
+        .withMessage("Invalid Android ID")
+        .bail()
+        .trim()
+        .matches(ANDROID_ID_PATTERN)
+        .withMessage("Invalid Android ID"),
+    body("device_model")
+        .optional({ values: "falsy" })
+        .isString()
+        .trim()
+        .isLength({ max: 150 })
+        .withMessage("Device model must be 150 characters or less"),
+];
+
+const isMoney = (value) =>
+    value !== null && value !== "" && !Number.isNaN(Number(value)) && Number(value) >= 0;
+
+// Required on create. Older clients still send `price`; it means the app price.
+const appPriceRequiredRule = () =>
+    body("app_price").custom((value, { req }) => {
+        const price = value ?? req.body.price;
+        if (!isMoney(price)) {
+            throw new Error("App price is required and must be 0 or more");
+        }
+        return true;
+    });
+
+// Empty / null = no website option; 0 = website included free; > 0 = add-on
+const webAddonPriceRule = () =>
+    body("web_addon_price")
+        .optional({ values: "undefined" })
+        .custom((value) => {
+            if (value === null || value === "" || isMoney(value)) return true;
+            throw new Error("Website add-on price must be 0 or more, or left empty");
+        });
 
 /**
  * Validation rules for user registration
  */
 const registerValidation = [
+    // Not normalized here: the controller stores the canonical form
+    // (utils/userEmail.js) and needs the typed form to match older rows.
     body("email")
+        .trim()
         .isEmail()
-        .withMessage("Please provide a valid email address")
-        .normalizeEmail(),
+        .withMessage("Please provide a valid email address"),
     body("password")
         .isLength({ min: 6 })
         .withMessage("Password must be at least 6 characters long")
@@ -27,6 +105,7 @@ const registerValidation = [
         .withMessage("Last name is required")
         .isLength({ min: 2, max: 100 })
         .withMessage("Last name must be between 2 and 100 characters"),
+    ...appDeviceRules(),
 ];
 
 /**
@@ -34,10 +113,11 @@ const registerValidation = [
  */
 const loginValidation = [
     body("email")
+        .trim()
         .isEmail()
-        .withMessage("Please provide a valid email address")
-        .normalizeEmail(),
+        .withMessage("Please provide a valid email address"),
     body("password").notEmpty().withMessage("Password is required"),
+    ...appDeviceRules(),
 ];
 
 /**
@@ -56,13 +136,91 @@ const createCourseValidation = [
         .withMessage("Course slug is required")
         .matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
         .withMessage("Slug must be lowercase alphanumeric with hyphens"),
-    body("price")
-        .isFloat({ min: 0 })
-        .withMessage("Price must be a positive number"),
+    appPriceRequiredRule(),
+    webAddonPriceRule(),
     body("description")
         .optional()
         .isString()
         .withMessage("Description must be a string"),
+];
+
+/**
+ * Validation rules for course update (every field optional)
+ */
+const updateCourseValidation = [
+    param("id").isUUID().withMessage("Invalid course"),
+    body("app_price")
+        .optional()
+        .custom((value) => {
+            if (isMoney(value)) return true;
+            throw new Error("App price must be 0 or more");
+        }),
+    body("price")
+        .optional()
+        .custom((value) => {
+            if (isMoney(value)) return true;
+            throw new Error("Price must be 0 or more");
+        }),
+    webAddonPriceRule(),
+];
+
+/**
+ * Course checkout: buy the course (optionally with the website add-on), or
+ * add website access to a course already owned in the app.
+ */
+const purchaseCourseValidation = [
+    param("id").isUUID().withMessage("Invalid course"),
+    body("include_web_addon")
+        .optional()
+        .isBoolean()
+        .withMessage("include_web_addon must be true or false")
+        .toBoolean(),
+    body("add_web_access")
+        .optional()
+        .isBoolean()
+        .withMessage("add_web_access must be true or false")
+        .toBoolean(),
+];
+
+const courseIdParamValidation = [param("id").isUUID().withMessage("Invalid course")];
+
+const playbackValidation = [
+    param("courseId").isUUID().withMessage("Invalid course"),
+    param("videoId").isUUID().withMessage("Invalid lesson"),
+];
+
+/**
+ * Admin resets the device a purchase is bound to
+ */
+const resetDeviceValidation = [
+    param("id").isUUID().withMessage("Invalid purchase"),
+    body("reason")
+        .optional({ values: "falsy" })
+        .isString()
+        .trim()
+        .isLength({ max: 500 })
+        .withMessage("Reason must be 500 characters or less"),
+    body("override")
+        .optional()
+        .isBoolean()
+        .withMessage("override must be true or false")
+        .toBoolean(),
+    body().custom((value) => {
+        if (value?.override === true || value?.override === "true") {
+            if (!value.reason || !String(value.reason).trim()) {
+                throw new Error("Give a reason when going over the reset limit");
+            }
+        }
+        return true;
+    }),
+];
+
+const updateCourseAccessValidation = [
+    param("id").isUUID().withMessage("Invalid purchase"),
+    body("web_access")
+        .isBoolean()
+        .withMessage("web_access must be true or false")
+        .toBoolean(),
 ];
 
 /**
@@ -147,6 +305,203 @@ const approveRequestValidation = [
             }
             return true;
         }),
+];
+
+// ---------------------------------------------------------------------------
+// Website accounts: admin user management and password reset
+// ---------------------------------------------------------------------------
+
+const STRONG_PASSWORD_MESSAGE =
+    "Password must be at least 8 characters and include an uppercase letter, a lowercase letter and a number";
+
+/**
+ * Rule for passwords set by an admin or through a reset link. Register keeps
+ * its older rule because the mobile Courses app validates against it.
+ */
+const strongPasswordRule = (field = "password", { optional = false } = {}) => {
+    let chain = body(field);
+    // An empty password field counts as "not given"
+    if (optional) chain = chain.optional({ values: "falsy" });
+    return chain
+        .isString()
+        .withMessage("Password is required")
+        .bail()
+        .isLength({ min: 8, max: 128 })
+        .withMessage(STRONG_PASSWORD_MESSAGE)
+        .bail()
+        .matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/)
+        .withMessage(STRONG_PASSWORD_MESSAGE);
+};
+
+// Trimmed and checked only: controllers store the canonical form
+// (utils/userEmail.js) and use the typed form to match older rows.
+const userEmailRule = (field = "email", { optional = false } = {}) => {
+    let chain = body(field);
+    if (optional) chain = chain.optional({ values: "falsy" });
+    return chain
+        .isString()
+        .withMessage("Please provide a valid email address")
+        .bail()
+        .trim()
+        .isEmail()
+        .withMessage("Please provide a valid email address");
+};
+
+const nameRule = (field, label, { optional = false } = {}) => {
+    let chain = body(field);
+    if (optional) chain = chain.optional();
+    return chain
+        .isString()
+        .withMessage(`${label} is required`)
+        .bail()
+        .trim()
+        .notEmpty()
+        .withMessage(`${label} is required`)
+        .isLength({ max: 100 })
+        .withMessage(`${label} must be 100 characters or less`);
+};
+
+const userIdParamRule = () => param("id").isUUID().withMessage("Invalid user");
+
+/**
+ * Admin creates a user. Password is optional: without one, the user is
+ * emailed a link to set their own.
+ */
+const adminCreateUserValidation = [
+    userEmailRule(),
+    nameRule("first_name", "First name"),
+    nameRule("last_name", "Last name"),
+    optionalPhoneRule(),
+    strongPasswordRule("password", { optional: true }),
+    body("role")
+        .optional()
+        .isIn(["user", "admin"])
+        .withMessage("Role must be user or admin"),
+];
+
+/**
+ * Admin edits a user (every field optional)
+ */
+const adminUpdateUserValidation = [
+    userIdParamRule(),
+    userEmailRule("email", { optional: true }),
+    nameRule("first_name", "First name", { optional: true }),
+    nameRule("last_name", "Last name", { optional: true }),
+    strongPasswordRule("password", { optional: true }),
+    // "" removes the phone; a number is normalized
+    body("phone")
+        .optional({ values: "null" })
+        .custom((value) => {
+            if (value === "" || normalizePhone(value)) return true;
+            throw new Error("Enter a valid mobile number (10 digits, or with country code)");
+        }),
+    body("role")
+        .optional()
+        .isIn(["user", "admin"])
+        .withMessage("Role must be user or admin"),
+    body("is_active")
+        .optional()
+        .isBoolean()
+        .withMessage("is_active must be true or false")
+        .toBoolean(),
+];
+
+const adminUserIdValidation = [userIdParamRule()];
+
+const forgotPasswordValidation = [
+    userEmailRule(),
+    body("method")
+        .optional()
+        .isIn(["link", "code"])
+        .withMessage('method must be "link" or "code"'),
+];
+
+const resetPasswordValidation = [
+    // Either the emailed link's token, or the emailed code with its challenge_id
+    body("token")
+        .optional({ values: "falsy" })
+        .isString()
+        .withMessage("Invalid or expired reset link")
+        .bail()
+        .trim()
+        .isLength({ min: 32, max: 128 })
+        .withMessage("Invalid or expired reset link"),
+    body("challenge_id")
+        .if(body("token").not().exists({ values: "falsy" }))
+        .isUUID()
+        .withMessage("Use the link from the email, or enter the code you were sent"),
+    body("code")
+        .if(body("token").not().exists({ values: "falsy" }))
+        .isString()
+        .withMessage("Enter the 6-digit code from the email")
+        .bail()
+        .trim()
+        .matches(/^\d{6}$/)
+        .withMessage("Enter the 6-digit code from the email"),
+    strongPasswordRule(),
+];
+
+/**
+ * Sign-up step 1: details + password; a code is emailed. Same password rule
+ * as /register (the mobile Courses app checks against it).
+ */
+const signupStartValidation = [
+    userEmailRule(),
+    body("password")
+        .isString()
+        .withMessage("Password is required")
+        .bail()
+        .isLength({ min: 6, max: 128 })
+        .withMessage("Password must be at least 6 characters long")
+        .bail()
+        .matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/)
+        .withMessage(
+            "Password must contain at least one uppercase letter, one lowercase letter, and one number"
+        ),
+    nameRule("first_name", "First name"),
+    nameRule("last_name", "Last name"),
+    optionalPhoneRule(),
+];
+
+// Sign-up step 2: the code (+ optional app device fields)
+const signupVerifyValidation = [...otpCodeRules(), ...appDeviceRules()];
+
+const verifyEmailConfirmValidation = [...otpCodeRules()];
+
+/**
+ * Admin grants course access: pick an existing user (user_id) or enroll by
+ * email. With an email that has no account, first and last name create one.
+ */
+const grantCourseAccessValidation = [
+    param("id").isUUID().withMessage("Invalid course"),
+    body("user_id")
+        .optional({ values: "falsy" })
+        .isUUID()
+        .withMessage("Invalid user"),
+    userEmailRule("email", { optional: true }),
+    body("first_name")
+        .optional({ values: "falsy" })
+        .isString()
+        .trim()
+        .isLength({ max: 100 })
+        .withMessage("First name must be 100 characters or less"),
+    body("last_name")
+        .optional({ values: "falsy" })
+        .isString()
+        .trim()
+        .isLength({ max: 100 })
+        .withMessage("Last name must be 100 characters or less"),
+    body("web_access")
+        .optional()
+        .isBoolean()
+        .withMessage("web_access must be true or false")
+        .toBoolean(),
+    body().custom((value) => {
+        if (!value || (!value.user_id && !value.email)) {
+            throw new Error("Select a user or enter an email address");
+        }
+        return true;
+    }),
 ];
 
 // ---------------------------------------------------------------------------
@@ -281,6 +636,16 @@ const appRejectValidation = [
 module.exports = {
     registerValidation,
     loginValidation,
+    adminCreateUserValidation,
+    adminUpdateUserValidation,
+    signupStartValidation,
+    signupVerifyValidation,
+    verifyEmailConfirmValidation,
+    adminUserIdValidation,
+    forgotPasswordValidation,
+    resetPasswordValidation,
+    grantCourseAccessValidation,
+    STRONG_PASSWORD_MESSAGE,
     appSignupValidation,
     appVerifySignupValidation,
     appLoginValidation,
@@ -290,6 +655,12 @@ module.exports = {
     appUserIdValidation,
     appRejectValidation,
     createCourseValidation,
+    updateCourseValidation,
+    purchaseCourseValidation,
+    courseIdParamValidation,
+    playbackValidation,
+    resetDeviceValidation,
+    updateCourseAccessValidation,
     createVideoValidation,
     updateVideoValidation,
     createRequestValidation,

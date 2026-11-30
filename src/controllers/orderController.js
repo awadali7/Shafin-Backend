@@ -5,6 +5,7 @@ const {
     getPincodeZoneHint,
 } = require("../utils/pricing");
 const { createNotification } = require("./notificationController");
+const { grantPaidCourseOrder } = require("../utils/courseGrant");
 const {
     sendOrderConfirmedEmail,
     sendOrderShippedEmail,
@@ -699,6 +700,9 @@ const adminMarkOrderPaid = async (req, res, next) => {
                 ]
             );
         }
+
+        // Course orders: same access as an online payment (this used to grant nothing)
+        await grantPaidCourseOrder(client, order, { grantedBy: req.user.id });
 
         await client.query("COMMIT");
 

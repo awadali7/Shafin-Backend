@@ -1,5 +1,30 @@
 const { verifyToken } = require("../config/jwt");
 const { query } = require("../config/database");
+const { hashDeviceId, deviceHeaderGraceActive } = require("../utils/deviceIdentity");
+
+/**
+ * Which client this session belongs to: the website, or the Android app on a
+ * given device (see utils/courseEntitlement.js). Tokens without a session id
+ * are treated as the website.
+ */
+const describeSession = (row, req) => {
+    const client = row?.client === "app" ? "app" : "web";
+    // The app sends its device ID on every call (X-Device-Id); it must be the
+    // device this session logged in from, so a copied token is useless elsewhere
+    let deviceHeader = "not_applicable";
+    if (client === "app") {
+        const sent = req?.headers?.["x-device-id"];
+        // "grace": no header, but older app builds are still allowed (see deviceIdentity.js)
+        if (!sent) deviceHeader = deviceHeaderGraceActive() ? "grace" : "missing";
+        else deviceHeader = row.device_id_hash && hashDeviceId(sent) === row.device_id_hash ? "match" : "mismatch";
+    }
+    return {
+        client,
+        deviceIdHash: row?.device_id_hash || null,
+        androidIdHash: row?.android_id_hash || null,
+        deviceHeader,
+    };
+};
 
 /**
  * Middleware to authenticate JWT token
@@ -44,9 +69,10 @@ const authenticate = async (req, res, next) => {
         }
 
         // Validate session if sessionId is present in token
+        let sessionRow = null;
         if (decoded.sessionId) {
             const sessionResult = await query(
-                `SELECT id FROM user_sessions 
+                `SELECT id, client, device_id_hash, android_id_hash FROM user_sessions 
                  WHERE session_token = $1 
                  AND user_id = $2 
                  AND is_active = true 
@@ -60,6 +86,7 @@ const authenticate = async (req, res, next) => {
                     message: "Session expired or invalid. Please login again.",
                 });
             }
+            sessionRow = sessionResult.rows[0];
 
             // Update last activity
             await query(
@@ -74,7 +101,7 @@ const authenticate = async (req, res, next) => {
         }
 
         // Attach user and sessionId to request object
-        req.user = { ...user, sessionId: decoded.sessionId };
+        req.user = { ...user, sessionId: decoded.sessionId, session: describeSession(sessionRow, req) };
         next();
     } catch (error) {
         return res.status(401).json({
@@ -134,9 +161,10 @@ const optionalAuthenticate = async (req, res, next) => {
         const user = result.rows[0];
 
         // Validate session if sessionId is present
+        let sessionRow = null;
         if (decoded.sessionId) {
             const sessionResult = await query(
-                `SELECT id FROM user_sessions 
+                `SELECT id, client, device_id_hash, android_id_hash FROM user_sessions 
                  WHERE session_token = $1 
                  AND user_id = $2 
                  AND is_active = true 
@@ -148,6 +176,7 @@ const optionalAuthenticate = async (req, res, next) => {
                 // Invalid session, continue without authentication
                 return next();
             }
+            sessionRow = sessionResult.rows[0];
 
             // Update last activity
             await query(
@@ -161,7 +190,7 @@ const optionalAuthenticate = async (req, res, next) => {
         }
 
         // Attach user to request object
-        req.user = { ...user, sessionId: decoded.sessionId };
+        req.user = { ...user, sessionId: decoded.sessionId, session: describeSession(sessionRow, req) };
         next();
     } catch (error) {
         // Token invalid or error, continue without authentication

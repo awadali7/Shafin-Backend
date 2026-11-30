@@ -1,4 +1,5 @@
 const express = require("express");
+const rateLimit = require("express-rate-limit");
 const router = express.Router();
 const multer = require("multer");
 const path = require("path");
@@ -6,8 +7,29 @@ const fs = require("fs");
 const { v4: uuidv4 } = require("uuid");
 const videoController = require("../controllers/videoController");
 const { authenticate, optionalAuthenticate, isAdmin } = require("../middleware/auth");
-const { createVideoValidation, updateVideoValidation } = require("../utils/validators");
+const {
+    createVideoValidation,
+    updateVideoValidation,
+    playbackValidation,
+} = require("../utils/validators");
 const validate = require("../middleware/validate");
+
+// Keyed by the logged-in user (these routes run after authenticate), so
+// carrier NAT sharing one IP doesn't lock out other customers.
+const perUserLimiter = (limit, windowMinutes = 15) =>
+    rateLimit({
+        windowMs: windowMinutes * 60 * 1000,
+        limit,
+        standardHeaders: "draft-7",
+        legacyHeaders: false,
+        validate: { trustProxy: false },
+        keyGenerator: (req) => (req.user?.id ? `user:${req.user.id}` : req.ip),
+        message: {
+            success: false,
+            code: "RATE_LIMITED",
+            message: "Too many attempts. Please try again later.",
+        },
+    });
 
 // Create PDFs directory if it doesn't exist
 const pdfsDir = path.join(__dirname, "../../uploads/pdfs");
@@ -55,6 +77,16 @@ const jsonParser = express.json({ limit: "50mb" });
 // users and admins get lesson URLs and everyone else gets only the free first lesson
 router.get("/:courseId/videos", optionalAuthenticate, videoController.getCourseVideos);
 router.get("/:courseId/videos/:videoId", optionalAuthenticate, videoController.getVideoById);
+
+// Playback check before each lesson (website and app): who, where, which device
+router.post(
+    "/:courseId/videos/:videoId/playback",
+    authenticate,
+    perUserLimiter(300),
+    playbackValidation,
+    validate,
+    videoController.authorizePlayback
+);
 
 // Admin only routes
 router.post(

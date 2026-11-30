@@ -2,6 +2,12 @@ const bcrypt = require("bcryptjs");
 const { query } = require("../config/database");
 const { normalizeImageUrl } = require("../utils/helpers");
 const { protectLesson } = require("../utils/lessonAccess");
+const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
+const {
+    resolveCourseAccess,
+    accessSummary,
+    sessionChannel,
+} = require("../utils/courseEntitlement");
 
 /**
  * Get current user profile
@@ -9,7 +15,7 @@ const { protectLesson } = require("../utils/lessonAccess");
 const getProfile = async (req, res, next) => {
     try {
         const result = await query(
-            `SELECT id, email, first_name, last_name, role, email_verified, created_at, 
+            `SELECT id, email, phone, phone_verified, first_name, last_name, role, email_verified, created_at, 
                     user_type, profile_picture, terms_accepted_at, last_login_at, last_login_ip, last_login_device
              FROM users WHERE id = $1`,
             [req.user.id]
@@ -30,6 +36,7 @@ const getProfile = async (req, res, next) => {
 const updateProfile = async (req, res, next) => {
     try {
         const { first_name, last_name, email } = req.body;
+        const { normalizePhone, findUserByPhone } = require("../utils/phone");
         const updates = [];
         const values = [];
         let paramCount = 1;
@@ -44,22 +51,52 @@ const updateProfile = async (req, res, next) => {
             values.push(last_name);
         }
 
-        if (email && email !== req.user.email) {
-            // Check if email already exists
-            const emailCheck = await query(
-                "SELECT id FROM users WHERE email = $1 AND id != $2",
-                [email, req.user.id]
-            );
-
-            if (emailCheck.rows.length > 0) {
-                return res.status(409).json({
+        if (email) {
+            // Stored in canonical form, like register (utils/userEmail.js)
+            const canonical = canonicalEmail(email);
+            if (!canonical) {
+                return res.status(400).json({
                     success: false,
-                    message: "Email already in use",
+                    message: "Please provide a valid email address",
                 });
             }
 
-            updates.push(`email = $${paramCount++}`);
-            values.push(email);
+            if (canonical !== req.user.email) {
+                const taken = (await findUsersByEmail(query, email)).some(
+                    (u) => u.id !== req.user.id
+                );
+
+                if (taken) {
+                    return res.status(409).json({
+                        success: false,
+                        message: "Email already in use",
+                    });
+                }
+
+                updates.push(`email = $${paramCount++}`);
+                values.push(canonical);
+            }
+        }
+
+        // Optional mobile number: "" removes it; one account per number
+        if (req.body.phone !== undefined) {
+            const phone = req.body.phone ? normalizePhone(req.body.phone) : null;
+            if (req.body.phone && !phone) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Enter a valid mobile number (10 digits, or with country code)",
+                });
+            }
+            if (await findUserByPhone(query, phone, "id", req.user.id)) {
+                return res.status(409).json({
+                    success: false,
+                    code: "PHONE_TAKEN",
+                    message: "This mobile number is already used by another account.",
+                });
+            }
+            updates.push(`phone = $${paramCount}`);
+            updates.push(`phone_verified = (phone_verified AND phone IS NOT DISTINCT FROM $${paramCount++})`);
+            values.push(phone);
         }
 
         if (updates.length === 0) {
@@ -152,33 +189,52 @@ const deleteProfilePicture = async (req, res, next) => {
  */
 const getUserCourses = async (req, res, next) => {
     try {
+        const channel = sessionChannel(req.user);
         const result = await query(
-            `SELECT 
+            `SELECT
                 c.id,
                 c.name,
                 c.slug,
                 c.description,
                 c.price,
+                c.app_price,
+                c.web_addon_price,
                 c.cover_image,
+                ca.id AS access_id,
                 ca.access_start,
                 ca.access_end,
                 ca.is_active as access_active,
-                CASE 
-                    WHEN CURRENT_TIMESTAMP BETWEEN ca.access_start AND ca.access_end 
-                    THEN true 
-                    ELSE false 
-                END as has_valid_access
+                ca.app_access,
+                ca.web_access,
+                CASE
+                    WHEN CURRENT_TIMESTAMP BETWEEN ca.access_start AND ca.access_end
+                    THEN true
+                    ELSE false
+                END as has_valid_access,
+                (db.id IS NOT NULL) AS device_activated,
+                db.device_model AS activated_device_model,
+                db.bound_at AS device_bound_at,
+                COALESCE(db.device_id_hash = $2, false) AS activated_on_this_device
              FROM course_access ca
              JOIN courses c ON ca.course_id = c.id
+             LEFT JOIN device_bindings db ON db.course_access_id = ca.id AND db.is_active
              WHERE ca.user_id = $1 AND ca.is_active = true
              ORDER BY ca.created_at DESC`,
-            [req.user.id]
+            [req.user.id, channel.deviceIdHash]
         );
 
-        // Normalize image URLs before returning
+        // can_play_here: website needs web_access; the app needs app_access and
+        // this device to be the purchase's device (or not yet activated:
+        // the app then calls POST /courses/:id/activate)
         const courses = result.rows.map((course) => ({
             ...course,
             cover_image: normalizeImageUrl(course.cover_image),
+            can_play_here:
+                course.has_valid_access &&
+                (channel.client === "app"
+                    ? course.app_access && course.activated_on_this_device
+                    : course.web_access),
+            ...(channel.client === "app" ? {} : { activated_on_this_device: undefined }),
         }));
 
         res.json({
@@ -198,13 +254,10 @@ const getCourseProgress = async (req, res, next) => {
         const { courseId } = req.params;
         const userId = req.user.id;
 
-        // Check if user has access to this course
-        const accessCheck = await query(
-            `SELECT * FROM course_access
-             WHERE user_id = $1 AND course_id = $2 AND is_active = true
-             AND CURRENT_TIMESTAMP BETWEEN access_start AND access_end`,
-            [userId, courseId]
-        );
+        // Owns the course, and may its paid lessons play here?
+        const resolved = await resolveCourseAccess(query, req.user, courseId);
+        const hasAccess = Boolean(resolved.access);
+        const canPlayHere = resolved.decision.allowed;
 
         // Get course info
         const courseResult = await query(
@@ -246,7 +299,6 @@ const getCourseProgress = async (req, res, next) => {
         const videos = videosResult.rows.map((video) => {
             const progress = progressMap[video.id];
             const isFirstVideo = video.order_index === 0;
-            const hasAccess = accessCheck.rows.length > 0;
 
             // First video is always unlocked if user has access OR if no access (free preview)
             const isUnlocked =
@@ -260,7 +312,7 @@ const getCourseProgress = async (req, res, next) => {
                     watched_at: progress?.watched_at || null,
                     unlocked_at: progress?.unlocked_at || null,
                 },
-                { hasAccess }
+                { hasAccess: canPlayHere, isAdmin: req.user.role === "admin" }
             );
         });
 
@@ -273,8 +325,9 @@ const getCourseProgress = async (req, res, next) => {
             success: true,
             data: {
                 course: courseResult.rows[0],
-                hasAccess: accessCheck.rows.length > 0,
-                access: accessCheck.rows[0] || null,
+                hasAccess,
+                access: resolved.access,
+                playback: accessSummary(resolved),
                 videos,
                 progress: {
                     total: totalVideos,

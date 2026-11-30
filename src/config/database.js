@@ -71,6 +71,54 @@ const ensureRequiredSchema = async () => {
                 ADD COLUMN IF NOT EXISTS origin_state VARCHAR(255),
                 ADD COLUMN IF NOT EXISTS origin_pincode VARCHAR(20)
             `);
+            // Password links store only a SHA-256 of the token
+            // (migrations/password_reset_token_hash.sql; additive, safe to repeat)
+            await pool.query(`
+                ALTER TABLE password_resets
+                ADD COLUMN IF NOT EXISTS token_hash VARCHAR(64)
+            `);
+            await pool.query(`
+                ALTER TABLE password_resets ALTER COLUMN token DROP NOT NULL
+            `);
+            await pool.query(`
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_password_resets_token_hash
+                ON password_resets(token_hash)
+            `);
+            // The app/website access + device lock version backfills data, so its
+            // migration is run by hand. Without it every logged-in request would
+            // fail (sessions are read with their new columns): refuse to start.
+            const appAccessSchema = await pool.query(`
+                SELECT
+                    to_regclass('public.device_bindings') IS NOT NULL AS has_bindings,
+                    EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'user_sessions' AND column_name = 'client'
+                    ) AS has_session_client,
+                    to_regclass('public.user_otps') IS NOT NULL AS has_otps,
+                    to_regclass('public.course_certificates') IS NOT NULL AS has_certificates,
+                    EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'users' AND column_name = 'phone'
+                    ) AS has_user_phone
+            `);
+            const { has_bindings, has_session_client, has_otps, has_user_phone, has_certificates } =
+                appAccessSchema.rows[0];
+            if (!has_certificates) {
+                throw new Error(
+                    "Database is missing migrations/course_certificates.sql. Run it, then start the server."
+                );
+            }
+            if (!has_bindings || !has_session_client) {
+                throw new Error(
+                    "Database is missing migrations/course_app_access_device_lock.sql. Run it, then start the server."
+                );
+            }
+            // Accounts: unique email/phone + sign-up codes
+            if (!has_otps || !has_user_phone) {
+                throw new Error(
+                    "Database is missing migrations/user_accounts_email_phone_otp.sql. Run it, then start the server."
+                );
+            }
         })().catch((error) => {
             schemaReadyPromise = null;
             throw error;
