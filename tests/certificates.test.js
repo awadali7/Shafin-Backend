@@ -196,3 +196,23 @@ describe('issued automatically when the last lesson is watched', () => {
         spy.mockRestore();
     });
 });
+
+describe('links use the first website address when FRONTEND_URL lists several', () => {
+    const { verifyUrl } = require('../src/utils/certificates');
+    const { getSiteUrl } = require('../src/utils/helpers');
+    const saved = process.env.FRONTEND_URL;
+    afterAll(() => { process.env.FRONTEND_URL = saved; });
+
+    test('production value "https://diagtools.in,https://www.diagtools.in"', () => {
+        process.env.FRONTEND_URL = 'https://diagtools.in,https://www.diagtools.in';
+        expect(getSiteUrl()).toBe('https://diagtools.in');
+        expect(verifyUrl('DT-7K4Q-M2XP-9C')).toBe('https://diagtools.in/verify/DT-7K4Q-M2XP-9C');
+    });
+
+    test('trailing slash, spaces, or unset', () => {
+        process.env.FRONTEND_URL = ' https://www.diagtools.in/ , https://diagtools.in';
+        expect(getSiteUrl()).toBe('https://www.diagtools.in');
+        delete process.env.FRONTEND_URL;
+        expect(getSiteUrl()).toBe('https://diagtools.in');
+    });
+});

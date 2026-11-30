@@ -140,6 +140,14 @@ const formatVideoEmbedUrl = (url) => {
 };
 
 /**
+ * The website's address for links in emails and certificates. FRONTEND_URL
+ * may list several origins for CORS ("https://diagtools.in,https://www.diagtools.in"):
+ * links use the first one.
+ */
+const getSiteUrl = () =>
+    ((process.env.FRONTEND_URL || "").split(",")[0].trim() || "https://diagtools.in").replace(/\/+$/, "");
+
+/**
  * Get public URL for uploads/assets
  * Uses PUBLIC_URL if set, otherwise BACKEND_URL, otherwise FRONTEND_URL
  * Upload files are served by the backend, so BACKEND_URL must win over FRONTEND_URL
@@ -210,6 +218,7 @@ const normalizeImageUrl = (url) => {
 };
 
 module.exports = {
+    getSiteUrl,
     generateSlug,
     formatDate,
     isPast,

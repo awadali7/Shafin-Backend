@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const { getActiveCourseAccess } = require("./courseEntitlement");
+const { getSiteUrl } = require("./helpers");
 
 /**
  * Course completion certificates (table course_certificates).
@@ -122,8 +123,8 @@ const publicCertificate = (cert) => ({
     ...(cert.revoked_at ? { revoked_on: new Date(cert.revoked_at).toISOString().slice(0, 10) } : {}),
 });
 
-const verifyUrl = (verificationId) =>
-    `${(process.env.FRONTEND_URL || "https://diagtools.in").replace(/\/$/, "")}/verify/${verificationId}`;
+// QR code / "check this certificate" link
+const verifyUrl = (verificationId) => `${getSiteUrl()}/verify/${verificationId}`;
 
 module.exports = {
     ISSUING_BODY,

@@ -1,4 +1,5 @@
 const nodemailer = require("nodemailer");
+const { getSiteUrl } = require("../utils/helpers");
 require("dotenv").config();
 
 // Create reusable transporter object
@@ -125,7 +126,7 @@ const sendCoursePurchaseSuccessEmail = async (
     accessEnd
 ) => {
     const subject = `Course Purchase Confirmed: ${courseName}`;
-    const frontendUrl = process.env.FRONTEND_URL || "";
+    const frontendUrl = getSiteUrl();
     const coursesUrl = `${frontendUrl}/courses`;
     const accessText = accessEnd
         ? `Your access is active until ${new Date(accessEnd).toLocaleDateString()}.`
@@ -188,7 +189,7 @@ const sendPasswordResetEmail = async (
     resetToken,
     expiresIn = "1 hour"
 ) => {
-    const resetUrl = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}`;
+    const resetUrl = `${getSiteUrl()}/reset-password?token=${resetToken}`;
     const subject = "Password Reset Request";
     const html = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
@@ -216,7 +217,7 @@ const sendAccountSetupEmail = async (
     courseName = null,
     expiresIn = "3 days"
 ) => {
-    const setupUrl = `${process.env.FRONTEND_URL}/reset-password?token=${setupToken}&setup=1`;
+    const setupUrl = `${getSiteUrl()}/reset-password?token=${setupToken}&setup=1`;
     const subject = "Your DiagTools account is ready: set your password";
     const courseLine = courseName
         ? `<p>You have been enrolled in <strong>${escapeHtml(courseName)}</strong>.</p>`
@@ -533,7 +534,7 @@ const sendKYCPendingEmail = async (userEmail, userName, kycType = "Student KYC")
  */
 const sendOrderConfirmedEmail = async (userEmail, userName, orderNumber, orderTotal) => {
     const subject = `Order Confirmed – #${orderNumber}`;
-    const frontendUrl = process.env.FRONTEND_URL || "";
+    const frontendUrl = getSiteUrl();
     const orderUrl = `${frontendUrl}/orders`;
     const html = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
@@ -573,7 +574,7 @@ const sendOrderShippedEmail = async (
     destinationCity
 ) => {
     const subject = `Your Order #${orderNumber} Has Been Shipped!`;
-    const frontendUrl = process.env.FRONTEND_URL || "";
+    const frontendUrl = getSiteUrl();
     const orderUrl = `${frontendUrl}/orders`;
     const trackingSection = trackingNumber
         ? `
@@ -606,7 +607,7 @@ const sendOrderShippedEmail = async (
  */
 const sendOrderDeliveredEmail = async (userEmail, userName, orderNumber) => {
     const subject = `Your Order #${orderNumber} Has Been Delivered!`;
-    const frontendUrl = process.env.FRONTEND_URL || "";
+    const frontendUrl = getSiteUrl();
     const orderUrl = `${frontendUrl}/orders`;
     const html = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
@@ -641,7 +642,7 @@ const sendOrderStatusUpdateEmail = async (userEmail, userName, orderNumber, stat
     const info = statusLabels[status] || { label: status.charAt(0).toUpperCase() + status.slice(1), color: "#495057", icon: "📋", bg: "#f8f9fa", border: "#6c757d" };
 
     const subject = `Order #${orderNumber} Status Update: ${info.label}`;
-    const frontendUrl = process.env.FRONTEND_URL || "";
+    const frontendUrl = getSiteUrl();
     const orderUrl = `${frontendUrl}/orders`;
     const html = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
@@ -675,7 +676,7 @@ const sendTrackingUpdatedEmail = async (
     estimatedDelivery
 ) => {
     const subject = `Tracking Update for Your Order #${orderNumber}`;
-    const frontendUrl = process.env.FRONTEND_URL || "";
+    const frontendUrl = getSiteUrl();
     const orderUrl = `${frontendUrl}/orders`;
 
     const deliveryLine = estimatedDelivery
@@ -753,7 +754,7 @@ const sendDigitalFileAccessEmail = async (
     accessEnd
 ) => {
     const subject = `You got access to ${fileName}`;
-    const frontendUrl = (process.env.FRONTEND_URL || "").split(",")[0].trim();
+    const frontendUrl = getSiteUrl();
     const downloadsUrl = `${frontendUrl}/downloads`;
     const html = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
