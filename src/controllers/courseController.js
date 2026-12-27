@@ -6,9 +6,18 @@ const {
 const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
 const {
     PricingError,
-    priceCourseCheckout,
+    licenceOptions,
+    priceLicenceCheckout,
     priceWebAddonUpgrade,
 } = require("../utils/coursePricing");
+const { checkCheckoutDevice } = require("../utils/deviceBinding");
+
+// What each licence costs, so the course page doesn't redo the arithmetic
+const withLicenceOptions = (course) => ({
+    ...course,
+    cover_image: normalizeImageUrl(course.cover_image),
+    licence_options: licenceOptions(course),
+});
 const {
     SETUP_TTL_HOURS,
     issuePasswordToken,
@@ -33,6 +42,7 @@ const getAllCourses = async (req, res, next) => {
                 price,
                 app_price,
                 web_addon_price,
+                web_price,
                 cover_image,
                 icon_name,
                 is_featured,
@@ -44,10 +54,7 @@ const getAllCourses = async (req, res, next) => {
         );
 
         // Normalize image URLs before returning
-        const courses = result.rows.map((course) => ({
-            ...course,
-            cover_image: normalizeImageUrl(course.cover_image),
-        }));
+        const courses = result.rows.map(withLicenceOptions);
 
         res.json({
             success: true,
@@ -72,6 +79,7 @@ const getFeaturedCourses = async (req, res, next) => {
                 price,
                 app_price,
                 web_addon_price,
+                web_price,
                 cover_image,
                 icon_name,
                 created_at,
@@ -83,10 +91,7 @@ const getFeaturedCourses = async (req, res, next) => {
         );
 
         // Normalize image URLs before returning
-        const courses = result.rows.map((course) => ({
-            ...course,
-            cover_image: normalizeImageUrl(course.cover_image),
-        }));
+        const courses = result.rows.map(withLicenceOptions);
 
         res.json({
             success: true,
@@ -105,7 +110,7 @@ const getCourseBySlug = async (req, res, next) => {
         const { slug } = req.params;
 
         const result = await query(
-            `SELECT id, name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, is_featured, created_at
+            `SELECT id, name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, is_featured, created_at
              FROM courses
              WHERE slug = $1 AND is_active = true
              LIMIT 1`,
@@ -119,15 +124,9 @@ const getCourseBySlug = async (req, res, next) => {
             });
         }
 
-        // Normalize image URL before returning
-        const course = {
-            ...result.rows[0],
-            cover_image: normalizeImageUrl(result.rows[0].cover_image),
-        };
-
         res.json({
             success: true,
-            data: course,
+            data: withLicenceOptions(result.rows[0]),
         });
     } catch (error) {
         next(error);
@@ -151,6 +150,7 @@ const createCourse = async (req, res, next) => {
         // courses.price is kept equal to app_price for course cards and old app builds.
         const appPrice = Number(req.body.app_price ?? req.body.price ?? 0);
         const webAddonPrice = normalizeAddonPrice(req.body.web_addon_price);
+        const webPrice = normalizeAddonPrice(req.body.web_price);
 
         // Handle cover image - supports multiple formats:
         // 1. File upload via multipart/form-data (req.file)
@@ -222,9 +222,9 @@ const createCourse = async (req, res, next) => {
         }
 
         const result = await query(
-            `INSERT INTO courses (name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, is_featured, created_by)
-             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)
-             RETURNING id, name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, is_featured, created_at`,
+            `INSERT INTO courses (name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, is_featured, created_by)
+             VALUES ($1, $2, $3, $4, $4, $5, $10, $6, $7, $8, $9)
+             RETURNING id, name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, is_featured, created_at`,
             [
                 name,
                 finalSlug,
@@ -235,6 +235,7 @@ const createCourse = async (req, res, next) => {
                 icon_name || null,
                 is_featured || false,
                 req.user.id,
+                webPrice ?? null,
             ]
         );
 
@@ -323,6 +324,10 @@ const updateCourse = async (req, res, next) => {
             updates.push(`web_addon_price = $${paramCount++}`);
             values.push(normalizeAddonPrice(req.body.web_addon_price));
         }
+        if (req.body.web_price !== undefined) {
+            updates.push(`web_price = $${paramCount++}`);
+            values.push(normalizeAddonPrice(req.body.web_price));
+        }
         if (icon_name !== undefined) {
             updates.push(`icon_name = $${paramCount++}`);
             values.push(icon_name);
@@ -350,7 +355,7 @@ const updateCourse = async (req, res, next) => {
             `UPDATE courses 
              SET ${updates.join(", ")}
              WHERE id = $${paramCount}
-             RETURNING id, name, slug, description, price, app_price, web_addon_price, cover_image, icon_name, created_at, updated_at`,
+             RETURNING id, name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, created_at, updated_at`,
             values
         );
 
@@ -407,7 +412,7 @@ const deleteCourse = async (req, res, next) => {
 };
 
 /**
- * web_addon_price from a form/JSON body: '' or null = no website option.
+ * web_addon_price / web_price from a form/JSON body: '' or null = not offered.
  */
 const normalizeAddonPrice = (value) => {
     if (value === undefined) return undefined;
@@ -419,7 +424,7 @@ const normalizeAddonPrice = (value) => {
  * Create the pending order + course_orders row for a checkout price
  * (utils/coursePricing.js). Razorpay then charges orders.total.
  */
-const createCourseOrder = async (client, userId, course, pricing) => {
+const createCourseOrder = async (client, userId, course, pricing, deviceId = null) => {
     const orderRes = await client.query(
         `INSERT INTO orders (user_id, status, subtotal, shipping_cost, total)
          VALUES ($1, 'pending', $2, 0, $2)
@@ -431,8 +436,9 @@ const createCourseOrder = async (client, userId, course, pricing) => {
     // course_orders links the order to the course and records what it paid for
     await client.query(
         `INSERT INTO course_orders (order_id, course_id, course_name, course_price,
-                                    kind, app_price, web_addon_price, includes_web_access)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+                                    kind, app_price, web_addon_price, includes_web_access,
+                                    includes_app_access, licence_type, web_price, device_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
             order.id,
             course.id,
@@ -442,6 +448,11 @@ const createCourseOrder = async (client, userId, course, pricing) => {
             pricing.app_price,
             pricing.web_addon_price,
             pricing.includes_web_access,
+            // A website add-on order adds nothing to the app side
+            pricing.kind === "web_addon" ? false : pricing.includes_app_access !== false,
+            pricing.licence_type || null,
+            pricing.web_price || 0,
+            deviceId,
         ]
     );
     return order;
@@ -462,7 +473,7 @@ const purchaseCourse = async (req, res, next) => {
 
         // Check if course exists and is active
         const courseRes = await client.query(
-            `SELECT id, name, price, app_price, web_addon_price FROM courses WHERE id = $1 AND is_active = true`,
+            `SELECT id, name, price, app_price, web_addon_price, web_price FROM courses WHERE id = $1 AND is_active = true`,
             [courseId]
         );
 
@@ -477,6 +488,8 @@ const purchaseCourse = async (req, res, next) => {
         const course = courseRes.rows[0];
         const includeWebAddon = req.body?.include_web_addon === true;
         const addWebAccess = req.body?.add_web_access === true;
+        // 'web' | 'android' | 'both'; older website builds send include_web_addon
+        const licenceType = req.body?.licence_type || null;
 
         // Does the user already own this course?
         const existingAccess = await client.query(
@@ -560,10 +573,20 @@ const purchaseCourse = async (req, res, next) => {
             });
         }
 
+        // Validate the licence before anything that redirects the customer
+        if (licenceType && !["web", "android", "both"].includes(licenceType)) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({
+                success: false,
+                code: "INVALID_LICENCE_TYPE",
+                message: "Choose a Web, Android or Web + Android licence.",
+            });
+        }
+
         if (!emailVerified) return refuseUnverified();
 
         // Total comes from the database prices, never from the client
-        const pricing = priceCourseCheckout(course, { includeWebAddon });
+        const pricing = priceLicenceCheckout(course, { licenceType, includeWebAddon });
 
         // Check user type and course terms
         const userCheck = await client.query(
@@ -636,7 +659,39 @@ const purchaseCourse = async (req, res, next) => {
             }
         }
 
-        const order = await createCourseOrder(client, userId, course, pricing);
+        // Android licence: the phone it plays on. Required unless the account
+        // already has a phone (then that phone is used). Older website builds
+        // (no licence_type) send none: the next app login binds, as before.
+        let deviceId = null;
+        if (pricing.includes_app_access && licenceType) {
+            const deviceCheck = await checkCheckoutDevice(
+                client.query.bind(client),
+                userId,
+                req.body?.device_id
+            );
+            if (!deviceCheck.ok) {
+                await client.query("ROLLBACK");
+                return res
+                    .status(
+                        deviceCheck.code === "DEVICE_IN_USE" || deviceCheck.code === "DEVICE_ID_DIFFERENT"
+                            ? 409
+                            : 400
+                    )
+                    .json({
+                        success: false,
+                        code: deviceCheck.code,
+                        message: deviceCheck.message,
+                        requires_device_id: true,
+                        data: {
+                            bound_device_id: deviceCheck.binding?.device_id || null,
+                            bound_device_model: deviceCheck.binding?.device_model || null,
+                        },
+                    });
+            }
+            deviceId = deviceCheck.device?.deviceId || deviceCheck.binding?.device_id || null;
+        }
+
+        const order = await createCourseOrder(client, userId, course, pricing, deviceId);
 
         await client.query("COMMIT");
 
@@ -645,6 +700,7 @@ const purchaseCourse = async (req, res, next) => {
             data: {
                 order_id: order.id,
                 ...pricing,
+                device_id: deviceId,
             },
         });
     } catch (error) {
@@ -678,8 +734,10 @@ const grantCourseAccess = async (req, res, next) => {
     try {
         const { id: courseId } = req.params;
         const { user_id, email: rawEmail, access_start, access_end } = req.body;
-        // New grants are app-only unless the admin also allows the website
+        // Licence: Android unless the admin picks otherwise (web_access /
+        // app_access flags; older admin builds only send web_access)
         const webAccess = req.body.web_access === true;
+        const appAccess = req.body.app_access !== false;
         const firstName = String(req.body.first_name || "").trim();
         const lastName = String(req.body.last_name || "").trim();
         const adminId = req.user.id;
@@ -804,9 +862,9 @@ const grantCourseAccess = async (req, res, next) => {
         const accessResult = await client.query(
             `INSERT INTO course_access (user_id, course_id, request_id, access_start, access_end, granted_by,
                                         app_access, web_access)
-             VALUES ($1, $2, NULL, $3, $4, $5, true, $6)
+             VALUES ($1, $2, NULL, $3, $4, $5, $7, $6)
              RETURNING id, access_start, access_end, app_access, web_access`,
-            [user.id, courseId, access_start, access_end, adminId, webAccess]
+            [user.id, courseId, access_start, access_end, adminId, webAccess, appAccess]
         );
 
         // Unlock all videos for the course

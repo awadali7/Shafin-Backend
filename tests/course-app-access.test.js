@@ -20,12 +20,10 @@ const { priceCourseCheckout, priceWebAddonUpgrade, webOption } = require('../src
 const { decideContentAccess, DEVICE_MISMATCH_MESSAGE } = require('../src/utils/courseEntitlement');
 const { hashDeviceId, hashAndroidId, readAppDevice } = require('../src/utils/deviceIdentity');
 const { grantPaidCourseOrder } = require('../src/utils/courseGrant');
-const { activateCourse, resetCourseDevice } = require('../src/controllers/deviceController');
 const { authorizePlayback } = require('../src/controllers/videoController');
 const { purchaseCourse } = require('../src/controllers/courseController');
 const { login } = require('../src/controllers/authController');
 const {
-    resetDeviceValidation,
     loginValidation,
     createCourseValidation,
 } = require('../src/utils/validators');
@@ -161,213 +159,7 @@ describe('who may play paid lessons (decideContentAccess)', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// In-memory device_bindings table behind the mocked database
-const deviceWorld = ({ access = { id: ACCESS_ID, user_id: USER_ID, course_id: COURSE_ID, app_access: true, web_access: false }, resetLimit = '2' } = {}) => {
-    const bindings = [];
-    const sessionsEnded = [];
-    let seq = 0;
-    route([
-        [/FROM course_access\s+WHERE user_id = \$1 AND course_id = \$2/, () => ({ rows: access ? [access] : [] })],
-        [/SELECT id, user_id FROM course_access WHERE id = \$1 FOR UPDATE/, () => ({ rows: access ? [access] : [] })],
-        [/SELECT device_model FROM user_sessions/, { rows: [{ device_model: 'Pixel 8' }] }],
-        [/SELECT setting_value FROM site_settings/, { rows: [{ setting_value: resetLimit }] }],
-        [
-            /FROM device_bindings\s+WHERE course_access_id = \$1 AND is_active = true/,
-            (sql, [id]) => ({ rows: bindings.filter((b) => b.course_access_id === id && b.is_active) }),
-        ],
-        [
-            /COUNT\(\*\)::int AS n FROM device_bindings/,
-            (sql, [id]) => ({ rows: [{ n: bindings.filter((b) => b.course_access_id === id && b.end_reason === 'admin_reset').length }] }),
-        ],
-        [
-            /INSERT INTO device_bindings/,
-            (sql, p) => {
-                const row = {
-                    id: `b${++seq}`,
-                    course_access_id: p[0],
-                    user_id: p[1],
-                    device_id_hash: p[2],
-                    android_id_hash: p[3],
-                    device_model: p[4],
-                    bound_at: '2026-12-01T10:00:00Z',
-                    is_active: true,
-                };
-                bindings.push(row);
-                return { rows: [{ bound_at: row.bound_at, device_model: row.device_model }] };
-            },
-        ],
-        [
-            /end_reason = 'same_phone_reinstall'/,
-            (sql, [id]) => {
-                Object.assign(bindings.find((b) => b.id === id), { is_active: false, end_reason: 'same_phone_reinstall' });
-                return { rows: [] };
-            },
-        ],
-        [
-            /end_reason = 'admin_reset'/,
-            (sql, [id, by, note, overridden]) => {
-                Object.assign(bindings.find((b) => b.id === id), {
-                    is_active: false,
-                    end_reason: 'admin_reset',
-                    ended_by: by,
-                    end_note: note,
-                    limit_overridden: overridden,
-                    ended_at: new Date().toISOString(),
-                });
-                return { rows: [] };
-            },
-        ],
-        [/UPDATE user_sessions SET is_active = false/, (sql, p) => { sessionsEnded.push(p[0]); return { rows: [] }; }],
-    ]);
-    return { bindings, sessionsEnded };
-};
-
-const appReq = (deviceUuid, { androidId = null } = {}) =>
-    mockReq({
-        params: { id: COURSE_ID },
-        user: {
-            id: USER_ID,
-            role: 'user',
-            sessionId: 's1',
-            session: {
-                client: 'app',
-                deviceIdHash: hashDeviceId(deviceUuid),
-                androidIdHash: androidId ? hashAndroidId(androidId) : null,
-                deviceHeader: 'match',
-            },
-        },
-    });
-
-const activate = async (req) => {
-    const res = mockRes();
-    await activateCourse(req, res, jest.fn());
-    return res;
-};
-
-const adminReset = async (body = {}) => {
-    const res = mockRes();
-    const next = jest.fn();
-    await resetCourseDevice(mockReq({ params: { id: ACCESS_ID }, user: { id: ADMIN_ID, role: 'admin' }, body }), res, next);
-    expect(next).not.toHaveBeenCalled();
-    return res;
-};
-
-describe('device lock: activation', () => {
-    test('the first device to activate is bound', async () => {
-        const { bindings } = deviceWorld();
-        const res = await activate(appReq(PHONE_A));
-        expect(statusOf(res)).toBe(201);
-        expect(bodyOf(res).data.status).toBe('activated');
-        expect(bindings).toHaveLength(1);
-        expect(bindings[0]).toMatchObject({ course_access_id: ACCESS_ID, device_id_hash: hashDeviceId(PHONE_A), device_model: 'Pixel 8' });
-        // the raw device ID is never stored
-        expect(JSON.stringify(bindings)).not.toContain(PHONE_A);
-    });
-
-    test('the same device again is fine', async () => {
-        deviceWorld();
-        await activate(appReq(PHONE_A));
-        const res = await activate(appReq(PHONE_A));
-        expect(statusOf(res)).toBe(200);
-        expect(bodyOf(res).data.status).toBe('already_activated');
-    });
-
-    test('a second device is refused with the support message', async () => {
-        const { bindings } = deviceWorld();
-        await activate(appReq(PHONE_A));
-        const res = await activate(appReq(PHONE_B));
-        expect(statusOf(res)).toBe(403);
-        expect(bodyOf(res)).toMatchObject({
-            code: 'DEVICE_MISMATCH',
-            message: 'This course is activated on another device. Contact support to change device.',
-            data: { bound_device_model: 'Pixel 8' },
-        });
-        expect(bindings.filter((b) => b.is_active)).toHaveLength(1);
-        expect(bindings[0].device_id_hash).toBe(hashDeviceId(PHONE_A));
-    });
-
-    test('a reinstall on the same phone (new app UUID, same ANDROID_ID) rebinds without a reset', async () => {
-        const { bindings } = deviceWorld();
-        await activate(appReq(PHONE_A, { androidId: 'a1b2c3d4e5f60718' }));
-        const res = await activate(appReq(PHONE_B, { androidId: 'A1B2C3D4E5F60718' }));
-        expect(statusOf(res)).toBe(200);
-        expect(bodyOf(res).data.status).toBe('reactivated');
-        expect(bindings[0]).toMatchObject({ is_active: false, end_reason: 'same_phone_reinstall' });
-        expect(bindings[1]).toMatchObject({ is_active: true, device_id_hash: hashDeviceId(PHONE_B) });
-    });
-
-    test('only an app session can activate (website sessions have no device)', async () => {
-        deviceWorld();
-        const res = await activate(mockReq({ params: { id: COURSE_ID }, user: { id: USER_ID, role: 'user', session: { client: 'web' } } }));
-        expect(statusOf(res)).toBe(400);
-        expect(bodyOf(res).code).toBe('APP_SESSION_REQUIRED');
-    });
-
-    test('no purchase, or a purchase without app access, cannot activate', async () => {
-        deviceWorld({ access: null });
-        expect(bodyOf(await activate(appReq(PHONE_A))).code).toBe('NO_ACCESS');
-        deviceWorld({ access: { id: ACCESS_ID, user_id: USER_ID, app_access: false, web_access: true } });
-        expect(bodyOf(await activate(appReq(PHONE_A))).code).toBe('NO_APP_ACCESS');
-    });
-});
-
-describe('device lock: admin reset', () => {
-    test('admin reset frees the purchase (logged), ends the app session, then a new device binds', async () => {
-        const { bindings, sessionsEnded } = deviceWorld();
-        await activate(appReq(PHONE_A));
-
-        const reset = await adminReset({ reason: 'New phone' });
-        expect(statusOf(reset)).toBe(200);
-        expect(bodyOf(reset).data).toMatchObject({ resets_used: 1, limit: 2, limit_overridden: false });
-        expect(bindings[0]).toMatchObject({ is_active: false, end_reason: 'admin_reset', ended_by: ADMIN_ID, end_note: 'New phone' });
-        expect(sessionsEnded).toEqual([USER_ID]);
-        expect(callsMatching(/UPDATE user_sessions SET is_active = false/)[0].sql).toMatch(/client = 'app'/);
-
-        const rebind = await activate(appReq(PHONE_B));
-        expect(statusOf(rebind)).toBe(201);
-        expect(bindings.filter((b) => b.is_active)).toEqual([
-            expect.objectContaining({ device_id_hash: hashDeviceId(PHONE_B) }),
-        ]);
-
-        // and the old phone is now the one refused
-        expect(bodyOf(await activate(appReq(PHONE_A))).code).toBe('DEVICE_MISMATCH');
-    });
-
-    test('resets are limited per year unless overridden with a reason', async () => {
-        const { bindings } = deviceWorld({ resetLimit: '1' });
-        await activate(appReq(PHONE_A));
-        expect(statusOf(await adminReset())).toBe(200);
-        await activate(appReq(PHONE_B));
-
-        const blocked = await adminReset();
-        expect(statusOf(blocked)).toBe(409);
-        expect(bodyOf(blocked)).toMatchObject({ code: 'RESET_LIMIT_REACHED', data: { resets_used: 1, limit: 1 } });
-
-        const noReason = await runValidation(resetDeviceValidation, mockReq({ params: { id: ACCESS_ID }, body: { override: true } }));
-        expect(noReason.array().map((e) => e.msg)).toContain('Give a reason when going over the reset limit');
-
-        const overridden = await adminReset({ override: true, reason: 'Phone stolen, police report seen' });
-        expect(statusOf(overridden)).toBe(200);
-        expect(bodyOf(overridden).data.limit_overridden).toBe(true);
-        expect(bindings[1]).toMatchObject({ end_reason: 'admin_reset', limit_overridden: true });
-    });
-
-    test('limit 0 means no limit', async () => {
-        deviceWorld({ resetLimit: '0' });
-        for (const phone of [PHONE_A, PHONE_B, PHONE_A]) {
-            await activate(appReq(phone));
-            expect(statusOf(await adminReset())).toBe(200);
-        }
-    });
-
-    test('resetting a purchase that was never activated says so', async () => {
-        deviceWorld();
-        const res = await adminReset();
-        expect(statusOf(res)).toBe(409);
-        expect(bodyOf(res).code).toBe('NOT_ACTIVATED');
-    });
-});
+// Device lock per account (bind, login, unbind, checkout Device ID): tests/device-licences.test.js
 
 // ---------------------------------------------------------------------------
 describe('playback authorization endpoint', () => {
@@ -375,7 +167,7 @@ describe('playback authorization endpoint', () => {
         route([
             [/FROM videos v\s+JOIN courses c/, { rows: [{ id: VIDEO_ID, video_url: 'https://www.youtube.com/watch?v=abc123XYZ00', order_index: orderIndex }] }],
             [/FROM course_access/, { rows: [{ id: ACCESS_ID, user_id: USER_ID, app_access: true, web_access: webAccess }] }],
-            [/FROM device_bindings/, { rows: binding ? [binding] : [] }],
+            [/SELECT id, bound_device_id, bound_device_hash/, { rows: binding ? [{ id: USER_ID, bound_device_hash: binding.device_id_hash, bound_android_id_hash: binding.android_id_hash, bound_device_model: binding.device_model }] : [] }],
         ]);
     const play = async (session) => {
         const res = mockRes();
@@ -429,7 +221,7 @@ describe('checkout', () => {
     });
     const checkoutWorld = ({ addon = '1500.00', owned = null, verified = true } = {}) =>
         route([
-            [/SELECT id, name, price, app_price, web_addon_price FROM courses/, { rows: [coursesRow(addon)] }],
+            [/SELECT id, name, price, app_price, web_addon_price, web_price FROM courses/, { rows: [coursesRow(addon)] }],
             [/SELECT id, web_access FROM course_access/, { rows: owned ? [owned] : [] }],
             [/SELECT email_verified FROM users/, { rows: [{ email_verified: verified }] }],
             [/SELECT user_type, course_terms_accepted_at FROM users/, { rows: [{ user_type: 'business_owner', course_terms_accepted_at: '2026-01-01' }] }],

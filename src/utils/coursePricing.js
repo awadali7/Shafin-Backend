@@ -3,11 +3,18 @@
  * 999.99 + 0.01 come out exact. Prices always come from the database, never
  * from the client.
  *
- * courses.web_addon_price decides the website option:
- *   NULL / empty -> 'none'      app only, no website option offered
- *   0            -> 'included'  website playback comes free with the app
- *   > 0          -> 'paid'      optional "Also get website access (+₹X)"
+ * Licences sold at checkout:
+ *   'web'     Web licence: courses.web_price (NULL = not sold website-only)
+ *   'android' Android licence: courses.app_price
+ *   'both'    Web + Android: app_price + web_addon_price
+ *
+ * courses.web_addon_price decides the website option with Android:
+ *   NULL / empty -> 'none'      Android only, no Web + Android
+ *   0            -> 'included'  website playback comes free with Android
+ *   > 0          -> 'paid'      Web + Android costs app_price + add-on
  */
+
+const LICENCE_TYPES = Object.freeze(["web", "android", "both"]);
 
 const toPaise = (value) => Math.round(Number(value) * 100);
 const fromPaise = (paise) => (paise / 100).toFixed(2);
@@ -29,6 +36,80 @@ const webOption = (course) => {
 // Rows from before the migration only have `price`
 const appPriceOf = (course) => course.app_price ?? course.price ?? 0;
 
+const isUnset = (value) => value === null || value === undefined || value === "";
+
+/** Web licence price, or null when the course isn't sold website-only. */
+const webPriceOf = (course) => (isUnset(course.web_price) ? null : course.web_price);
+
+/**
+ * What each licence costs for a course (strings, rupees), null = not sold.
+ * Shown on the course page; checkout recomputes it from the database.
+ */
+const licenceOptions = (course) => {
+    const option = webOption(course);
+    const appPaise = toPaise(appPriceOf(course));
+    const web = webPriceOf(course);
+    return {
+        web: web === null ? null : fromPaise(toPaise(web)),
+        android: fromPaise(appPaise),
+        both:
+            option === "none"
+                ? null
+                : fromPaise(appPaise + (option === "paid" ? toPaise(course.web_addon_price) : 0)),
+        // Android already includes the website (add-on price 0)
+        android_includes_web: option === "included",
+    };
+};
+
+const checkPaise = (...values) => {
+    if (values.some((p) => !Number.isFinite(p) || p < 0)) {
+        throw new PricingError("This course has an invalid price.", "INVALID_PRICE");
+    }
+};
+
+/**
+ * Price of buying the course as a licence. licenceType defaults from the
+ * older include_web_addon flag ('both' when ticked, else 'android').
+ */
+const priceLicenceCheckout = (course, { licenceType, includeWebAddon = false } = {}) => {
+    const type = licenceType || (includeWebAddon ? "both" : "android");
+    if (!LICENCE_TYPES.includes(type)) {
+        throw new PricingError("Choose a Web, Android or Web + Android licence.", "INVALID_LICENCE_TYPE");
+    }
+
+    if (type === "web") {
+        const web = webPriceOf(course);
+        if (web === null) {
+            throw new PricingError(
+                "This course isn't sold as a website-only licence.",
+                "WEB_LICENCE_NOT_OFFERED"
+            );
+        }
+        const webPaise = toPaise(web);
+        checkPaise(webPaise);
+        return {
+            kind: "course",
+            licence_type: "web",
+            web_option: webOption(course),
+            app_price: "0.00",
+            web_addon_price: "0.00",
+            web_price: fromPaise(webPaise),
+            includes_app_access: false,
+            includes_web_access: true,
+            total: fromPaise(webPaise),
+        };
+    }
+
+    const appPricing = priceCourseCheckout(course, { includeWebAddon: type === "both" });
+    return {
+        ...appPricing,
+        // Android with the website included free is a Web + Android licence
+        licence_type: appPricing.includes_web_access ? "both" : "android",
+        web_price: "0.00",
+        includes_app_access: true,
+    };
+};
+
 /**
  * Price of buying the course, optionally with the website add-on.
  */
@@ -43,9 +124,7 @@ const priceCourseCheckout = (course, { includeWebAddon = false } = {}) => {
 
     const appPaise = toPaise(appPriceOf(course));
     const addonPaise = option === "paid" && includeWebAddon ? toPaise(course.web_addon_price) : 0;
-    if (!Number.isFinite(appPaise) || !Number.isFinite(addonPaise) || appPaise < 0 || addonPaise < 0) {
-        throw new PricingError("This course has an invalid price.", "INVALID_PRICE");
-    }
+    checkPaise(appPaise, addonPaise);
 
     return {
         kind: "course",
@@ -81,8 +160,11 @@ const priceWebAddonUpgrade = (course) => {
 };
 
 module.exports = {
+    LICENCE_TYPES,
     PricingError,
     webOption,
+    licenceOptions,
+    priceLicenceCheckout,
     priceCourseCheckout,
     priceWebAddonUpgrade,
     toPaise,

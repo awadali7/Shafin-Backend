@@ -99,10 +99,27 @@ const ensureRequiredSchema = async () => {
                     EXISTS (
                         SELECT 1 FROM information_schema.columns
                         WHERE table_name = 'users' AND column_name = 'phone'
-                    ) AS has_user_phone
+                    ) AS has_user_phone,
+                    to_regclass('public.device_audit_logs') IS NOT NULL AS has_device_audit,
+                    EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'users' AND column_name = 'bound_device_hash'
+                    ) AS has_account_device,
+                    EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'course_orders' AND column_name = 'licence_type'
+                    ) AS has_order_licence
             `);
-            const { has_bindings, has_session_client, has_otps, has_user_phone, has_certificates } =
-                appAccessSchema.rows[0];
+            const {
+                has_bindings,
+                has_session_client,
+                has_otps,
+                has_user_phone,
+                has_certificates,
+                has_device_audit,
+                has_account_device,
+                has_order_licence,
+            } = appAccessSchema.rows[0];
             if (!has_certificates) {
                 throw new Error(
                     "Database is missing migrations/course_certificates.sql. Run it, then start the server."
@@ -111,6 +128,13 @@ const ensureRequiredSchema = async () => {
             if (!has_bindings || !has_session_client) {
                 throw new Error(
                     "Database is missing migrations/course_app_access_device_lock.sql. Run it, then start the server."
+                );
+            }
+            // Device licences: one Android phone per account, Web/Android
+            // licences at checkout. Every logged-in request reads the phone.
+            if (!has_device_audit || !has_account_device || !has_order_licence) {
+                throw new Error(
+                    "Database is missing migrations/device_licences.sql. Run it, then start the server."
                 );
             }
             // Accounts: unique email/phone + sign-up codes

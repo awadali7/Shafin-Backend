@@ -20,8 +20,8 @@ const {
     verifyOtp,
     sendOtpError,
 } = require("../utils/otp");
-const { bindAppPurchasesOnLogin } = require("./deviceController");
-const { deviceErrorBody, DEVICE_MISMATCH_MESSAGE } = require("../utils/courseEntitlement");
+const { resolveAppLogin, publicBinding } = require("../utils/deviceBinding");
+const { deviceErrorBody, ACCOUNT_LINKED_MESSAGE } = require("../utils/courseEntitlement");
 const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
 const {
     RESET_TTL_HOURS,
@@ -351,6 +351,26 @@ const register = async (req, res, next) => {
 };
 
 /**
+ * resolveAppLogin (utils/deviceBinding.js) in its own transaction. A refused
+ * phone is still logged (blocked_attempt), so the refusal commits too.
+ */
+const resolveAppLoginInTransaction = async (userId, appDevice) => {
+    const client = await getClient();
+    const run = client.query.bind(client);
+    try {
+        await run("BEGIN");
+        const result = await resolveAppLogin(run, userId, appDevice);
+        await run("COMMIT");
+        return result;
+    } catch (error) {
+        await run("ROLLBACK").catch(() => {});
+        throw error;
+    } finally {
+        client.release();
+    }
+};
+
+/**
  * Login user
  */
 const login = async (req, res, next) => {
@@ -393,28 +413,19 @@ const login = async (req, res, next) => {
         const appDevice = readAppDevice(req.body);
         const sessionClient = appDevice ? "app" : "web";
 
-        // App login: bind this user's not-yet-activated purchases to this phone
-        // (first device wins). If every course is held by another phone, refuse
-        // the login itself, before any session is created, so the phone that
-        // owns the courses stays logged in.
-        const devices = appDevice ? await bindAppPurchasesOnLogin(user.id, appDevice) : undefined;
-        if (devices && devices.refused.length > 0 && devices.bound.length === 0) {
-            const held = devices.refused[0];
-            return res.status(403).json(
-                deviceErrorBody(
-                    "DEVICE_MISMATCH",
-                    devices.refused.length === 1
-                        ? DEVICE_MISMATCH_MESSAGE
-                        : "Your courses are activated on another device. Contact support to change device.",
-                    { device_model: held.bound_device_model, bound_at: held.bound_at },
-                    {
-                        courses: devices.refused.map((r) => ({
-                            course_id: r.course_id,
-                            course_name: r.course_name,
-                        })),
-                    }
-                )
-            );
+        // App login: one Android phone per account. Another phone is refused
+        // before any session is created, so the account's phone stays logged
+        // in. An account with an Android licence but no phone yet binds this
+        // one; a reinstall on the same phone (same ANDROID_ID) rebinds.
+        let device;
+        if (appDevice) {
+            const loginDevice = await resolveAppLoginInTransaction(user.id, appDevice);
+            if (!loginDevice.allowed) {
+                return res
+                    .status(403)
+                    .json(deviceErrorBody("DEVICE_MISMATCH", ACCOUNT_LINKED_MESSAGE, loginDevice.binding));
+            }
+            device = loginDevice;
         }
 
         // Check for existing active sessions of this kind before creating new one
@@ -503,11 +514,31 @@ const login = async (req, res, next) => {
             sessionId: sessionToken,
         });
 
+        // The app waits for KYC approval before showing the Device ID
+        const kyc = await query(
+            "SELECT status FROM kyc_verifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+            [user.id]
+        );
+
         res.json({
             success: true,
             message: "Login successful",
             data: {
-                ...(devices ? { devices } : {}),
+                ...(device
+                    ? {
+                          device: {
+                              status: device.status,
+                              this_device_bound: Boolean(
+                                  device.binding &&
+                                      device.binding.device_id_hash === appDevice.deviceIdHash
+                              ),
+                              ...publicBinding(device.binding),
+                          },
+                          // Courses app checklist v2 shape: one phone per
+                          // account now, so nothing is ever partly refused
+                          devices: { bound: [], refused: [] },
+                      }
+                    : {}),
                 user: {
                     id: user.id,
                     email: user.email,
@@ -515,6 +546,7 @@ const login = async (req, res, next) => {
                     last_name: user.last_name,
                     role: user.role,
                     user_type: user.user_type,
+                    kyc_status: kyc.rows[0]?.status || "not_submitted",
                 },
                 token,
                 refreshToken,

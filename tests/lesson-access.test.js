@@ -47,7 +47,21 @@ const routeQueries = ({ hasAccess, webAccess = true, binding = null }) => {
                     : [],
             };
         }
-        if (/FROM device_bindings/.test(sql)) return { rows: binding ? [binding] : [] };
+        // The account's phone (users.bound_device_*), see utils/deviceBinding.js
+        if (/bound_device_hash/.test(sql) && /FROM users/.test(sql)) {
+            return {
+                rows: binding
+                    ? [{
+                          id: USER_ID,
+                          bound_device_id: null,
+                          bound_device_hash: binding.device_id_hash,
+                          bound_android_id_hash: binding.android_id_hash,
+                          bound_device_model: binding.device_model,
+                          device_bound_at: null,
+                      }]
+                    : [],
+            };
+        }
         if (/FROM courses/.test(sql)) {
             return { rows: [{ id: COURSE_ID, name: 'ECU Programming', slug: 'ecu-programming' }] };
         }

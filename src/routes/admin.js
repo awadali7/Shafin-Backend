@@ -16,6 +16,8 @@ const {
     adminUpdateUserValidation,
     adminUserIdValidation,
     resetDeviceValidation,
+    unbindDeviceValidation,
+    bindDeviceValidation,
     updateCourseAccessValidation,
 } = require("../utils/validators");
 const validate = require("../middleware/validate");
@@ -56,7 +58,23 @@ router.post(
 router.post("/announcements", adminController.createAnnouncement);
 router.get("/announcements", adminController.getAnnouncements);
 
-// Course access: app/website access type and device lock per purchase
+// The account's Android phone: history, unbind (signs the app out), manual bind
+router.get("/users/:id/device", deviceController.getUserDevice);
+router.post(
+    "/users/:id/unbind-device",
+    unbindDeviceValidation,
+    validate,
+    deviceController.unbindUserDevice
+);
+router.post(
+    "/users/:id/bind-device",
+    bindDeviceValidation,
+    validate,
+    deviceController.bindUserDevice
+);
+
+// Course access: licence (web / Android / both), expiry, revoke; reset-device
+// unbinds the purchase's account phone (older admin screens)
 router.get("/course-access", deviceController.listCourseAccess);
 router.post(
     "/course-access/:id/reset-device",

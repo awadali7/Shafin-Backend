@@ -6,12 +6,11 @@ const {
     accessSummary,
     sessionChannel,
     getActiveCourseAccess,
-    getActiveBinding,
     decideContentAccess,
     deviceErrorBody,
 } = require("../utils/courseEntitlement");
 const { getPlaybackSource } = require("../utils/videoPlayback");
-const { bindAccessToDevice } = require("./deviceController");
+const { getAccountDevice, bindAppSessionIfUnbound } = require("../utils/deviceBinding");
 const { authenticate } = require("../middleware/auth");
 
 /**
@@ -535,36 +534,12 @@ const deleteVideo = async (req, res, next) => {
 };
 
 /**
- * Bind a purchase to this app device inside a transaction (row locked, so two
- * first plays can't both bind). Returns the purchase's active binding after.
- */
-const bindOnFirstPlay = async (req, access, channel) => {
-    const client = await getClient();
-    const run = client.query.bind(client);
-    try {
-        await client.query("BEGIN");
-        await run("SELECT id FROM course_access WHERE id = $1 FOR UPDATE", [access.id]);
-        const model = await run("SELECT device_model FROM user_sessions WHERE session_token = $1", [
-            req.user.sessionId,
-        ]);
-        await bindAccessToDevice(run, access, channel, model.rows[0]?.device_model || null);
-        await client.query("COMMIT");
-    } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
-        if (error.code !== "23505") throw error; // 23505: another request bound it first
-    } finally {
-        client.release();
-    }
-    return getActiveBinding(query, access.id);
-};
-
-/**
  * POST /api/courses/:courseId/videos/:videoId/playback
  *
  * The check before every lesson play, on the website and in the app. The
  * server decides from the session (website, or the app on a device), the
- * purchase's app/web access and the device binding: never from what the
- * client says about itself.
+ * purchase's app/web access and the account's bound phone: never from what
+ * the client says about itself.
  *
  * Returns where to play the lesson. YouTube/Vimeo links can't be signed, so
  * `signed` is false; a host with signed URLs plugs in at utils/videoPlayback.js.
@@ -588,10 +563,10 @@ const authorizePlayback = async (req, res, next) => {
         const channel = sessionChannel(req.user);
         const access = await getActiveCourseAccess(query, req.user.id, courseId);
         let binding =
-            access && channel.client === "app" ? await getActiveBinding(query, access.id) : null;
+            access && channel.client === "app" ? await getAccountDevice(query, req.user.id) : null;
 
-        // First play in the app on a purchase with no device yet: this phone
-        // becomes its device (first device wins), as if it had activated
+        // First play in the app on an account with no phone yet: this phone
+        // becomes the account's phone, as an app login would have made it
         if (
             channel.client === "app" &&
             channel.deviceHeader === "match" &&
@@ -599,7 +574,7 @@ const authorizePlayback = async (req, res, next) => {
             !binding &&
             video.order_index !== 0
         ) {
-            binding = await bindOnFirstPlay(req, access, channel);
+            binding = await bindAppSessionIfUnbound(getClient, req.user, "playback");
         }
 
         const decision = decideContentAccess({
@@ -617,12 +592,6 @@ const authorizePlayback = async (req, res, next) => {
             return res
                 .status(decision.status)
                 .json(deviceErrorBody(decision.code, decision.message, binding));
-        }
-
-        if (binding && channel.client === "app") {
-            query("UPDATE device_bindings SET last_seen_at = NOW() WHERE id = $1", [binding.id]).catch(
-                (err) => console.error("Failed to update device last_seen_at:", err.message)
-            );
         }
 
         res.json({

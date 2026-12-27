@@ -16,6 +16,9 @@ router.delete("/profile/picture", userController.deleteProfilePicture);
 router.post("/accept-terms", userController.acceptTerms);
 router.get("/dashboard", userController.getUserDashboard);
 router.get("/courses", userController.getUserCourses);
+// The account's Android phone; checkout pre-check of an Android Device ID
+router.get("/device", userController.getMyDevice);
+router.post("/device/check", userController.checkMyDevice);
 router.get("/courses/:courseId/progress", userController.getCourseProgress);
 router.get("/navigation-stats", userController.getNavigationStats);
 router.get(

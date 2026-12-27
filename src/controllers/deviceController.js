@@ -4,10 +4,26 @@ const {
     deviceErrorBody,
     sessionChannel,
     getActiveCourseAccess,
-    getActiveBinding,
+    licenceTypeOf,
 } = require("../utils/courseEntitlement");
+const {
+    getAccountDevice,
+    bindAccountDevice,
+    bindAppSessionIfUnbound,
+    logDeviceEvent,
+    endAppSessions,
+    publicBinding,
+} = require("../utils/deviceBinding");
+const { hashDeviceId, parseDtDeviceId } = require("../utils/deviceIdentity");
 
-// Admin -> Settings: course_device_resets_per_year (0 = no limit)
+/**
+ * The account's Android phone (one per account, utils/deviceBinding.js):
+ * the app's activate call, and the admin side (unbind, manual bind, history,
+ * purchases and licences).
+ */
+
+// Admin -> Settings: course_device_resets_per_year (0 = no limit). Counts
+// admin unbinds per account in the last 12 months.
 const RESET_LIMIT_SETTING = "course_device_resets_per_year";
 const DEFAULT_RESET_LIMIT = 2;
 
@@ -19,165 +35,137 @@ const getResetLimit = async (run) => {
     return Number.isInteger(value) && value >= 0 ? value : DEFAULT_RESET_LIMIT;
 };
 
-const countResetsLastYear = async (run, courseAccessId) => {
+const countUnbindsLastYear = async (run, userId) => {
     const result = await run(
-        `SELECT COUNT(*)::int AS n FROM device_bindings
-         WHERE course_access_id = $1 AND end_reason = 'admin_reset'
-           AND ended_at > NOW() - INTERVAL '365 days'`,
-        [courseAccessId]
+        `SELECT COUNT(*)::int AS n FROM device_audit_logs
+         WHERE user_id = $1 AND action = 'unbound_by_admin'
+           AND created_at > NOW() - INTERVAL '365 days'`,
+        [userId]
     );
     return result.rows[0]?.n || 0;
 };
 
-const insertBinding = (run, access, channel, deviceModel) =>
-    run(
-        `INSERT INTO device_bindings (course_access_id, user_id, device_id_hash, android_id_hash, device_model)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING bound_at, device_model`,
-        [access.id, access.user_id, channel.deviceIdHash, channel.androidIdHash, deviceModel]
-    );
+const limitMessage = (used, limit) =>
+    `This account's phone has been unbound ${used} time${used === 1 ? "" : "s"} in the last 12 months (limit ${limit}). Tick "override" and give a reason to do it anyway.`;
 
 /**
- * Bind one purchase to this app device, first device wins. Shared by the
- * activate endpoint, first playback and app login.
+ * Free the account's phone, inside the caller's transaction (user row
+ * locked). Signs the app out (its next request gets 401), so the next phone
+ * that logs in with an Android licence becomes the account's phone.
  *
- * @param {Function} run query(text, params) inside the caller's transaction
- * @param {object} access course_access row (id, user_id), locked by the caller
- * @param {object} channel sessionChannel() of an app session
- * @returns {Promise<{status: 'activated'|'already_activated'|'reactivated'|'mismatch', binding: object}>}
+ * @returns {Promise<{status: 'not_bound'|'limit'|'unbound', used: number, limit: number, overLimit?: boolean}>}
  */
-const bindAccessToDevice = async (run, access, channel, deviceModel) => {
-    const binding = await getActiveBinding(run, access.id);
+const unbindAccount = async (run, userId, { adminId, reason = "", override = false }) => {
+    const binding = await getAccountDevice(run, userId, { forUpdate: true });
+    const limit = await getResetLimit(run);
+    const used = await countUnbindsLastYear(run, userId);
+    if (!binding) return { status: "not_bound", used, limit };
 
-    if (!binding) {
-        const inserted = await insertBinding(run, access, channel, deviceModel);
-        return { status: "activated", binding: inserted.rows[0] };
-    }
+    const overLimit = limit > 0 && used >= limit;
+    if (overLimit && !override) return { status: "limit", used, limit };
 
-    if (binding.device_id_hash === channel.deviceIdHash) {
-        await run("UPDATE device_bindings SET last_seen_at = NOW() WHERE id = $1", [binding.id]);
-        return { status: "already_activated", binding };
-    }
-
-    // Same phone, app reinstalled (new app UUID, same ANDROID_ID)
-    if (
-        channel.androidIdHash &&
-        binding.android_id_hash &&
-        binding.android_id_hash === channel.androidIdHash
-    ) {
-        await run(
-            `UPDATE device_bindings
-             SET is_active = false, ended_at = NOW(), end_reason = 'same_phone_reinstall'
-             WHERE id = $1`,
-            [binding.id]
-        );
-        const inserted = await insertBinding(run, access, channel, deviceModel || binding.device_model);
-        return { status: "reactivated", binding: inserted.rows[0] };
-    }
-
-    return { status: "mismatch", binding };
+    await run(
+        `UPDATE users
+         SET bound_device_id = NULL, bound_device_hash = NULL, bound_android_id_hash = NULL,
+             bound_device_model = NULL, device_bound_at = NULL
+         WHERE id = $1`,
+        [userId]
+    );
+    await logDeviceEvent(run, {
+        userId,
+        deviceId: binding.device_id,
+        deviceHash: binding.device_id_hash,
+        androidIdHash: binding.android_id_hash,
+        deviceModel: binding.device_model,
+        action: "unbound_by_admin",
+        source: "admin",
+        adminId,
+        note: reason || null,
+        limitOverridden: overLimit,
+    });
+    // Per-course bindings from before account phones: end them too, so the
+    // old history table never disagrees
+    await run(
+        `UPDATE device_bindings
+         SET is_active = false, ended_at = NOW(), ended_by = $2, end_reason = 'admin_reset', end_note = $3
+         WHERE user_id = $1 AND is_active = true`,
+        [userId, adminId, reason || null]
+    );
+    await endAppSessions(run, userId);
+    return { status: "unbound", used: used + 1, limit, overLimit };
 };
 
-/**
- * App login: the first app login after a purchase locks it to that phone.
- * Binds every current app purchase with no device yet; reports purchases
- * already held by another phone. Never fails the login itself.
- *
- * @returns {Promise<{bound: string[], refused: object[]}>}
- */
-const bindAppPurchasesOnLogin = async (userId, appDevice) => {
-    if (!appDevice) return { bound: [], refused: [] };
-    const channel = {
-        client: "app",
-        deviceIdHash: appDevice.deviceIdHash,
-        androidIdHash: appDevice.androidIdHash,
-    };
+const inTransaction = async (work) => {
     const client = await getClient();
     const run = client.query.bind(client);
     try {
-        await client.query("BEGIN");
-        const purchases = await run(
-            `SELECT ca.id, ca.user_id, ca.course_id, c.name AS course_name
-             FROM course_access ca
-             JOIN courses c ON c.id = ca.course_id
-             WHERE ca.user_id = $1 AND ca.is_active = true AND ca.app_access = true
-               AND CURRENT_TIMESTAMP BETWEEN ca.access_start AND ca.access_end
-             ORDER BY ca.created_at
-             FOR UPDATE OF ca`,
-            [userId]
-        );
-
-        const bound = [];
-        const refused = [];
-        for (const access of purchases.rows) {
-            const result = await bindAccessToDevice(run, access, channel, appDevice.deviceModel);
-            if (result.status === "mismatch") {
-                refused.push({
-                    course_id: access.course_id,
-                    course_name: access.course_name,
-                    bound_device_model: result.binding.device_model,
-                    bound_at: result.binding.bound_at,
-                    message: DEVICE_MISMATCH_MESSAGE,
-                });
-            } else {
-                bound.push(access.course_id);
-            }
-        }
-        await client.query("COMMIT");
-        return { bound, refused };
+        await run("BEGIN");
+        const result = await work(run);
+        await run(result?.rollback ? "ROLLBACK" : "COMMIT");
+        return result;
     } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
-        // Binding can still happen on activate/playback; don't block the login
-        console.error("Device binding at login failed:", error.message);
-        return { bound: [], refused: [] };
+        await run("ROLLBACK").catch(() => {});
+        throw error;
     } finally {
         client.release();
     }
 };
 
-const requireDeviceHeader = (res, channel) => {
-    if (channel.deviceHeader === "match" || channel.deviceHeader === "grace") return false;
-    if (channel.deviceHeader === "missing") {
-        res.status(400).json(
-            deviceErrorBody("DEVICE_ID_REQUIRED", "Update the DiagTools app to watch this course.")
-        );
-    } else {
-        res.status(403).json(deviceErrorBody("DEVICE_MISMATCH", DEVICE_MISMATCH_MESSAGE));
+const sendUnbindResult = (res, result) => {
+    if (result.status === "not_found") {
+        return res.status(404).json({ success: false, message: "User not found" });
     }
-    return true;
+    if (result.status === "not_bound") {
+        return res.status(409).json({
+            success: false,
+            code: "NOT_BOUND",
+            message: "This account isn't linked to an Android phone.",
+        });
+    }
+    if (result.status === "limit") {
+        return res.status(409).json({
+            success: false,
+            code: "RESET_LIMIT_REACHED",
+            message: limitMessage(result.used, result.limit),
+            data: { resets_used: result.used, limit: result.limit },
+        });
+    }
+    return res.json({
+        success: true,
+        message:
+            "Phone unbound. The app on it is signed out within seconds; the next phone that logs in with this account becomes its phone.",
+        data: { resets_used: result.used, limit: result.limit, limit_overridden: result.overLimit },
+    });
 };
 
 /**
  * POST /api/courses/:id/activate (Android app session)
  *
- * Binds this purchase to the device the app session logged in from. First
- * device wins; the same device again is fine; a reinstall on the same phone
- * (same ANDROID_ID) rebinds without an admin reset; any other device is
- * refused until an admin resets the binding. App login and first playback
- * bind automatically, so the app rarely needs this.
+ * Kept for app builds that call it. Phones are per account now: this binds
+ * the account to this phone if it has none yet, and says whether this
+ * course plays here.
  */
 const activateCourse = async (req, res, next) => {
-    const channel = sessionChannel(req.user);
-    if (channel.client !== "app" || !channel.deviceIdHash) {
-        return res.status(400).json({
-            success: false,
-            code: "APP_SESSION_REQUIRED",
-            message: "Log in from the DiagTools Android app to activate this course.",
-        });
-    }
-    if (requireDeviceHeader(res, channel)) return undefined;
-
-    const client = await getClient();
-    const run = client.query.bind(client);
     try {
-        await client.query("BEGIN");
+        const channel = sessionChannel(req.user);
+        if (channel.client !== "app" || !channel.deviceIdHash) {
+            return res.status(400).json({
+                success: false,
+                code: "APP_SESSION_REQUIRED",
+                message: "Log in from the DiagTools Android app to activate this course.",
+            });
+        }
+        if (channel.deviceHeader === "missing") {
+            return res
+                .status(400)
+                .json(deviceErrorBody("DEVICE_ID_REQUIRED", "Update the DiagTools app to watch this course."));
+        }
+        if (channel.deviceHeader === "mismatch") {
+            return res.status(403).json(deviceErrorBody("DEVICE_MISMATCH", DEVICE_MISMATCH_MESSAGE));
+        }
 
-        // Locks the purchase row: two activations at once can't both bind
-        const access = await getActiveCourseAccess(run, req.user.id, req.params.id, {
-            forUpdate: true,
-        });
+        const access = await getActiveCourseAccess(query, req.user.id, req.params.id);
         if (!access) {
-            await client.query("ROLLBACK");
             return res.status(403).json({
                 success: false,
                 code: "NO_ACCESS",
@@ -185,7 +173,6 @@ const activateCourse = async (req, res, next) => {
             });
         }
         if (!access.app_access) {
-            await client.query("ROLLBACK");
             return res.status(403).json({
                 success: false,
                 code: "NO_APP_ACCESS",
@@ -193,56 +180,28 @@ const activateCourse = async (req, res, next) => {
             });
         }
 
-        const sessionModel = await run(
-            "SELECT device_model FROM user_sessions WHERE session_token = $1",
-            [req.user.sessionId]
-        );
-        const deviceModel = sessionModel.rows[0]?.device_model || null;
-
-        const result = await bindAccessToDevice(run, access, channel, deviceModel);
-
-        if (result.status === "mismatch") {
-            await client.query("ROLLBACK");
-            return res
-                .status(403)
-                .json(deviceErrorBody("DEVICE_MISMATCH", DEVICE_MISMATCH_MESSAGE, result.binding));
+        const before = await getAccountDevice(query, req.user.id);
+        const binding = before || (await bindAppSessionIfUnbound(getClient, req.user, "app_sync"));
+        if (!binding || binding.device_id_hash !== channel.deviceIdHash) {
+            return res.status(403).json(deviceErrorBody("DEVICE_MISMATCH", DEVICE_MISMATCH_MESSAGE, binding));
         }
 
-        await client.query("COMMIT");
-        const messages = {
-            activated: "Course activated on this device.",
-            already_activated: "Course is active on this device.",
-            reactivated: "Course re-activated on this phone.",
-        };
-        return res.status(result.status === "activated" ? 201 : 200).json({
+        const status = before ? "already_activated" : "activated";
+        return res.status(before ? 200 : 201).json({
             success: true,
-            message: messages[result.status],
-            data: {
-                status: result.status,
-                bound_at: result.binding.bound_at,
-                device_model: result.binding.device_model,
-            },
+            message: before ? "Course is active on this device." : "Course activated on this device.",
+            data: { status, bound_at: binding.bound_at, device_model: binding.device_model },
         });
     } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
-        // Another activation for this purchase committed first
-        if (error.code === "23505") {
-            return res.status(409).json({
-                success: false,
-                code: "ACTIVATION_CONFLICT",
-                message: "This course was just activated. Please try again.",
-            });
-        }
         next(error);
-    } finally {
-        client.release();
     }
 };
 
 /**
  * GET /api/admin/course-access
- * Every purchase (paid, admin-granted or approved request) with its access
- * type and device status. Query: page, limit (max 100), search (user or course).
+ * Every purchase (paid, admin-granted or approved request) with its licence
+ * and the account's phone. Query: page, limit (max 100), search (user,
+ * course or Device ID), user_id.
  */
 const listCourseAccess = async (req, res, next) => {
     try {
@@ -250,19 +209,26 @@ const listCourseAccess = async (req, res, next) => {
         const limit = Math.min(Math.max(parseInt(req.query.limit) || 25, 1), 100);
         const offset = (page - 1) * limit;
         const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+        const userId = typeof req.query.user_id === "string" ? req.query.user_id.trim() : "";
 
         const params = [];
         let where = "WHERE 1=1";
         if (search) {
             params.push(`%${search}%`);
-            where += ` AND (u.email ILIKE $1 OR CONCAT_WS(' ', u.first_name, u.last_name) ILIKE $1 OR c.name ILIKE $1)`;
+            where += ` AND (u.email ILIKE $${params.length}
+                        OR CONCAT_WS(' ', u.first_name, u.last_name) ILIKE $${params.length}
+                        OR c.name ILIKE $${params.length}
+                        OR u.bound_device_id ILIKE $${params.length})`;
+        }
+        if (/^[0-9a-f-]{36}$/i.test(userId)) {
+            params.push(userId);
+            where += ` AND ca.user_id = $${params.length}`;
         }
 
         const fromClause = `
             FROM course_access ca
             JOIN users u ON u.id = ca.user_id
-            JOIN courses c ON c.id = ca.course_id
-            LEFT JOIN device_bindings db ON db.course_access_id = ca.id AND db.is_active`;
+            JOIN courses c ON c.id = ca.course_id`;
 
         const totalResult = await query(`SELECT COUNT(*) AS total ${fromClause} ${where}`, params);
         const total = parseInt(totalResult.rows[0].total);
@@ -284,30 +250,37 @@ const listCourseAccess = async (req, res, next) => {
                 ca.created_at,
                 CASE
                     WHEN ca.request_id IS NOT NULL THEN 'request'
-                    WHEN EXISTS (
-                        SELECT 1 FROM course_orders co
-                        JOIN orders o ON o.id = co.order_id
-                        WHERE o.user_id = ca.user_id AND co.course_id = ca.course_id
-                          AND o.status IN ('paid', 'shipped', 'dispatched', 'delivered')
-                    ) THEN 'purchase'
+                    WHEN last_order.order_id IS NOT NULL THEN 'purchase'
                     ELSE 'admin_grant'
                 END AS source,
-                db.device_model,
-                db.bound_at AS device_bound_at,
-                db.last_seen_at AS device_last_seen_at,
-                (db.id IS NOT NULL) AS device_bound,
-                (SELECT COUNT(*)::int FROM device_bindings r
-                  WHERE r.course_access_id = ca.id AND r.end_reason = 'admin_reset'
-                    AND r.ended_at > NOW() - INTERVAL '365 days') AS resets_last_year,
-                last_reset.ended_at AS last_reset_at,
+                last_order.licence_type AS order_licence_type,
+                last_order.device_id AS order_device_id,
+                last_order.order_id,
+                u.bound_device_id,
+                u.bound_device_model AS device_model,
+                u.device_bound_at,
+                (u.bound_device_hash IS NOT NULL) AS device_bound,
+                (SELECT COUNT(*)::int FROM device_audit_logs r
+                  WHERE r.user_id = ca.user_id AND r.action = 'unbound_by_admin'
+                    AND r.created_at > NOW() - INTERVAL '365 days') AS resets_last_year,
+                last_reset.created_at AS last_reset_at,
                 last_reset.reset_by_email AS last_reset_by
              ${fromClause}
              LEFT JOIN LATERAL (
-                SELECT r.ended_at, a.email AS reset_by_email
-                FROM device_bindings r
-                LEFT JOIN users a ON a.id = r.ended_by
-                WHERE r.course_access_id = ca.id AND r.end_reason = 'admin_reset'
-                ORDER BY r.ended_at DESC
+                SELECT co.order_id, co.licence_type, co.device_id
+                FROM course_orders co
+                JOIN orders o ON o.id = co.order_id
+                WHERE o.user_id = ca.user_id AND co.course_id = ca.course_id
+                  AND o.status IN ('paid', 'shipped', 'dispatched', 'delivered')
+                ORDER BY o.created_at DESC
+                LIMIT 1
+             ) last_order ON true
+             LEFT JOIN LATERAL (
+                SELECT r.created_at, a.email AS reset_by_email
+                FROM device_audit_logs r
+                LEFT JOIN users a ON a.id = r.admin_id
+                WHERE r.user_id = ca.user_id AND r.action = 'unbound_by_admin'
+                ORDER BY r.created_at DESC
                 LIMIT 1
              ) last_reset ON true
              ${where}
@@ -319,7 +292,7 @@ const listCourseAccess = async (req, res, next) => {
         res.json({
             success: true,
             data: {
-                access: result.rows,
+                access: result.rows.map((row) => ({ ...row, licence_type: licenceTypeOf(row) })),
                 reset_limit: await getResetLimit(query),
                 pagination: { page, limit, total, pages: Math.ceil(total / limit) },
             },
@@ -330,104 +303,270 @@ const listCourseAccess = async (req, res, next) => {
 };
 
 /**
- * POST /api/admin/course-access/:id/reset-device  { reason?, override? }
- * Frees the purchase's device so the next device that opens the course in the
- * app is bound. Logs who and when; limited per 12 months (Settings), unless
- * the admin overrides with a reason. Ends the user's app session so the old
- * phone can't simply re-activate.
+ * GET /api/admin/users/:id/device
+ * The account's phone, its history (bound / unbound / blocked attempts) and
+ * its licences.
  */
-const resetCourseDevice = async (req, res, next) => {
-    const client = await getClient();
-    const run = client.query.bind(client);
+const getUserDevice = async (req, res, next) => {
     try {
-        const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
-        const override = req.body.override === true;
-
-        await client.query("BEGIN");
-
-        const accessResult = await run(
-            "SELECT id, user_id FROM course_access WHERE id = $1 FOR UPDATE",
+        const userResult = await query(
+            "SELECT id, email, first_name, last_name, bound_device_hash FROM users WHERE id = $1",
             [req.params.id]
         );
-        if (accessResult.rows.length === 0) {
-            await client.query("ROLLBACK");
-            return res.status(404).json({ success: false, message: "Purchase not found" });
-        }
-        const access = accessResult.rows[0];
-
-        const binding = await getActiveBinding(run, access.id);
-        if (!binding) {
-            await client.query("ROLLBACK");
-            return res.status(409).json({
-                success: false,
-                code: "NOT_ACTIVATED",
-                message: "This purchase isn't activated on any device.",
-            });
+        if (userResult.rows.length === 0) {
+            return res.status(404).json({ success: false, message: "User not found" });
         }
 
-        const limit = await getResetLimit(run);
-        const used = await countResetsLastYear(run, access.id);
-        const overLimit = limit > 0 && used >= limit;
-        if (overLimit && !override) {
-            await client.query("ROLLBACK");
-            return res.status(409).json({
-                success: false,
-                code: "RESET_LIMIT_REACHED",
-                message: `This purchase has had ${used} device reset${used === 1 ? "" : "s"} in the last 12 months (limit ${limit}). Tick "override" and give a reason to reset anyway.`,
-                data: { resets_used: used, limit },
-            });
-        }
+        const [binding, history, licences, limit, used, lastApp] = await Promise.all([
+            getAccountDevice(query, req.params.id),
+            query(
+                `SELECT l.id, l.action, l.source, l.device_id, l.device_model, l.note,
+                        l.limit_overridden, l.created_at, a.email AS admin_email
+                 FROM device_audit_logs l
+                 LEFT JOIN users a ON a.id = l.admin_id
+                 WHERE l.user_id = $1
+                 ORDER BY l.created_at DESC
+                 LIMIT 50`,
+                [req.params.id]
+            ),
+            query(
+                `SELECT ca.id, ca.course_id, c.name AS course_name, ca.app_access, ca.web_access,
+                        ca.is_active, ca.access_start, ca.access_end,
+                        (ca.is_active AND CURRENT_TIMESTAMP BETWEEN ca.access_start AND ca.access_end) AS has_valid_access
+                 FROM course_access ca
+                 JOIN courses c ON c.id = ca.course_id
+                 WHERE ca.user_id = $1
+                 ORDER BY ca.created_at DESC`,
+                [req.params.id]
+            ),
+            getResetLimit(query),
+            countUnbindsLastYear(query, req.params.id),
+            query(
+                `SELECT device_model, last_activity, is_active
+                 FROM user_sessions
+                 WHERE user_id = $1 AND client = 'app'
+                 ORDER BY last_activity DESC NULLS LAST
+                 LIMIT 1`,
+                [req.params.id]
+            ),
+        ]);
 
-        await run(
-            `UPDATE device_bindings
-             SET is_active = false, ended_at = NOW(), ended_by = $2,
-                 end_reason = 'admin_reset', end_note = $3, limit_overridden = $4
-             WHERE id = $1`,
-            [binding.id, req.user.id, reason || null, overLimit]
-        );
-
-        // Log the user's app out: the next app login + activation binds a device
-        await run(
-            `UPDATE user_sessions SET is_active = false
-             WHERE user_id = $1 AND client = 'app' AND is_active = true`,
-            [access.user_id]
-        );
-
-        await client.query("COMMIT");
-
+        const user = userResult.rows[0];
         res.json({
             success: true,
-            message:
-                "Device reset. The next device that logs in to the app and opens this course will be bound to it.",
-            data: { resets_used: used + 1, limit, limit_overridden: overLimit },
+            data: {
+                user: { id: user.id, email: user.email, first_name: user.first_name, last_name: user.last_name },
+                device: {
+                    ...publicBinding(binding),
+                    // Bound before plain Device IDs were stored: shown after its next login
+                    device_id_unknown: Boolean(binding && !binding.device_id),
+                },
+                last_app_session: lastApp.rows[0] || null,
+                history: history.rows,
+                licences: licences.rows.map((row) => ({ ...row, licence_type: licenceTypeOf(row) })),
+                resets_used: used,
+                reset_limit: limit,
+            },
         });
     } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
         next(error);
-    } finally {
-        client.release();
     }
 };
 
 /**
- * PATCH /api/admin/course-access/:id  { web_access }
- * Give or remove website playback for one purchase (e.g. add-on paid offline).
+ * POST /api/admin/users/:id/unbind-device  { reason?, override? }
+ * Clears the account's phone and signs the app out (next request 401).
+ * Limited per 12 months (Settings) unless overridden with a reason.
+ */
+const unbindUserDevice = async (req, res, next) => {
+    try {
+        const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+        const override = req.body.override === true;
+        const result = await inTransaction(async (run) => {
+            const exists = await run("SELECT id FROM users WHERE id = $1", [req.params.id]);
+            if (exists.rows.length === 0) return { status: "not_found", rollback: true };
+            const outcome = await unbindAccount(run, req.params.id, { adminId: req.user.id, reason, override });
+            return { ...outcome, rollback: outcome.status !== "unbound" };
+        });
+        return sendUnbindResult(res, result);
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * POST /api/admin/users/:id/bind-device  { device_id, reason?, override? }
+ * Support links the account to a phone by the Device ID the app shows.
+ * Replacing another phone counts as an unbind (limit applies). The app is
+ * signed out, so only the new phone can log in.
+ */
+const bindUserDevice = async (req, res, next) => {
+    try {
+        const deviceId = parseDtDeviceId(req.body.device_id);
+        if (!deviceId) {
+            return res.status(400).json({
+                success: false,
+                code: "INVALID_DEVICE_ID",
+                message: "Enter the Device ID as the app shows it: DT-XXXX-XXXX-XXXX.",
+            });
+        }
+        const deviceIdHash = hashDeviceId(deviceId);
+        const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+        const override = req.body.override === true;
+        const adminId = req.user.id;
+        const userId = req.params.id;
+
+        const result = await inTransaction(async (run) => {
+            const exists = await run("SELECT id FROM users WHERE id = $1 FOR UPDATE", [userId]);
+            if (exists.rows.length === 0) return { status: "not_found", rollback: true };
+
+            const owner = await run(
+                "SELECT id, email FROM users WHERE bound_device_hash = $1 AND id <> $2",
+                [deviceIdHash, userId]
+            );
+            if (owner.rows.length > 0) {
+                return { status: "in_use", ownerEmail: owner.rows[0].email, rollback: true };
+            }
+
+            const current = await getAccountDevice(run, userId, { forUpdate: true });
+            if (current && current.device_id_hash === deviceIdHash) {
+                return { status: "unchanged", rollback: true };
+            }
+            if (current) {
+                const unbound = await unbindAccount(run, userId, { adminId, reason, override });
+                if (unbound.status !== "unbound") return { ...unbound, rollback: true };
+            }
+
+            // Model / ANDROID_ID if that phone has logged in to this account
+            const seen = await run(
+                `SELECT android_id_hash, device_model FROM user_sessions
+                 WHERE user_id = $1 AND client = 'app' AND device_id_hash = $2
+                 ORDER BY created_at DESC LIMIT 1`,
+                [userId, deviceIdHash]
+            );
+            const bound = await bindAccountDevice(
+                run,
+                userId,
+                {
+                    deviceId,
+                    deviceIdHash,
+                    androidIdHash: seen.rows[0]?.android_id_hash || null,
+                    deviceModel: seen.rows[0]?.device_model || null,
+                },
+                { action: "bound_by_admin", source: "admin", adminId, note: reason || null }
+            );
+            if (bound === "in_use") return { status: "in_use", rollback: true };
+            await endAppSessions(run, userId);
+            return { status: "bound", seenBefore: seen.rows.length > 0 };
+        });
+
+        if (result.status === "not_found") {
+            return res.status(404).json({ success: false, message: "User not found" });
+        }
+        if (result.status === "in_use") {
+            return res.status(409).json({
+                success: false,
+                code: "DEVICE_IN_USE",
+                message: result.ownerEmail
+                    ? `This Device ID is linked to another account (${result.ownerEmail}). Unbind it there first.`
+                    : "This Device ID is linked to another account. Unbind it there first.",
+            });
+        }
+        if (result.status === "unchanged") {
+            return res.json({ success: true, message: "This account is already linked to that phone." });
+        }
+        if (result.status === "limit") return sendUnbindResult(res, result);
+
+        return res.json({
+            success: true,
+            message: result.seenBefore
+                ? "Phone linked. The customer logs in to the app on it to watch Android courses."
+                : "Phone linked. That Device ID hasn't logged in to this account yet: check it with the customer.",
+            data: { bound_device_id: deviceId },
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * POST /api/admin/course-access/:id/reset-device  { reason?, override? }
+ * Older admin screens reset per purchase; phones are per account now, so
+ * this unbinds the phone of the purchase's account.
+ */
+const resetCourseDevice = async (req, res, next) => {
+    try {
+        const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+        const override = req.body.override === true;
+        const result = await inTransaction(async (run) => {
+            const access = await run("SELECT user_id FROM course_access WHERE id = $1", [req.params.id]);
+            if (access.rows.length === 0) return { status: "no_purchase", rollback: true };
+            const outcome = await unbindAccount(run, access.rows[0].user_id, {
+                adminId: req.user.id,
+                reason,
+                override,
+            });
+            return { ...outcome, rollback: outcome.status !== "unbound" };
+        });
+        if (result.status === "no_purchase") {
+            return res.status(404).json({ success: false, message: "Purchase not found" });
+        }
+        return sendUnbindResult(res, result);
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * PATCH /api/admin/course-access/:id  { web_access?, app_access?, access_end?, is_active? }
+ * Switch licence (Web / Android / both), extend or shorten expiry, revoke or
+ * restore one purchase.
  */
 const updateCourseAccess = async (req, res, next) => {
     try {
-        const result = await query(
-            `UPDATE course_access SET web_access = $2, updated_at = CURRENT_TIMESTAMP
-             WHERE id = $1
-             RETURNING id, app_access, web_access`,
-            [req.params.id, req.body.web_access]
+        const current = await query(
+            "SELECT id, app_access, web_access, access_start FROM course_access WHERE id = $1",
+            [req.params.id]
         );
-        if (result.rows.length === 0) {
+        if (current.rows.length === 0) {
             return res.status(404).json({ success: false, message: "Purchase not found" });
         }
+        const row = current.rows[0];
+        const app = req.body.app_access ?? row.app_access;
+        const web = req.body.web_access ?? row.web_access;
+        if (!app && !web) {
+            return res.status(400).json({
+                success: false,
+                message: "A purchase needs website or Android access. Revoke it instead.",
+            });
+        }
+        if (req.body.access_end !== undefined && new Date(req.body.access_end) <= new Date(row.access_start)) {
+            return res.status(400).json({ success: false, message: "Access end must be after access start" });
+        }
+
+        const result = await query(
+            `UPDATE course_access
+             SET app_access = $2, web_access = $3,
+                 access_end = COALESCE($4::timestamp, access_end),
+                 is_active = COALESCE($5::boolean, is_active),
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1
+             RETURNING id, app_access, web_access, access_start, access_end, is_active`,
+            // A Date, like every other access_end write: course_access stores
+            // local time without a zone, and pg converts Dates to it
+            [
+                req.params.id,
+                app,
+                web,
+                req.body.access_end ? new Date(req.body.access_end) : null,
+                req.body.is_active ?? null,
+            ]
+        );
+        const updated = result.rows[0];
         res.json({
             success: true,
-            message: req.body.web_access ? "Website access given." : "Website access removed.",
-            data: result.rows[0],
+            message: updated.is_active ? "Purchase updated." : "Access revoked.",
+            data: { ...updated, licence_type: licenceTypeOf(updated) },
         });
     } catch (error) {
         next(error);
@@ -436,10 +575,12 @@ const updateCourseAccess = async (req, res, next) => {
 
 module.exports = {
     activateCourse,
-    bindAccessToDevice,
-    bindAppPurchasesOnLogin,
     listCourseAccess,
+    getUserDevice,
+    unbindUserDevice,
+    bindUserDevice,
     resetCourseDevice,
     updateCourseAccess,
     getResetLimit,
+    unbindAccount,
 };

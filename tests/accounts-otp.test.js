@@ -33,7 +33,7 @@ const {
     resetPassword,
     login,
 } = require('../src/controllers/authController');
-const { bindAppPurchasesOnLogin, activateCourse } = require('../src/controllers/deviceController');
+const { activateCourse } = require('../src/controllers/deviceController');
 const { authorizePlayback } = require('../src/controllers/videoController');
 const { purchaseCourse } = require('../src/controllers/courseController');
 const { createUser } = require('../src/controllers/adminController');
@@ -330,7 +330,7 @@ describe('verifying the email of an existing account', () => {
 describe('purchases belong to a verified account', () => {
     const world = ({ verified }) =>
         route([
-            [/SELECT id, name, price, app_price, web_addon_price FROM courses/, { rows: [{ id: COURSE_ID, name: 'ECU', price: '5000.00', app_price: '5000.00', web_addon_price: '5000.00' }] }],
+            [/SELECT id, name, price, app_price, web_addon_price, web_price FROM courses/, { rows: [{ id: COURSE_ID, name: 'ECU', price: '5000.00', app_price: '5000.00', web_addon_price: '5000.00' }] }],
             [/SELECT id, web_access FROM course_access/, { rows: [] }],
             [/SELECT email_verified FROM users/, { rows: [{ email_verified: verified }] }],
             [/SELECT user_type, course_terms_accepted_at FROM users/, { rows: [{ user_type: 'business_owner', course_terms_accepted_at: '2026-01-01' }] }],
@@ -434,26 +434,8 @@ describe('admin: phone is one-per-account too', () => {
 });
 
 // ---------------------------------------------------------------------------
-describe('device lock: first app login, device header, first play', () => {
-    test('the first app login binds unbound purchases and reports ones held by another phone', async () => {
-        const bindings = [{ course_access_id: 'ca-2', device_id_hash: hashDeviceId(PHONE_B), device_model: 'Galaxy A54', id: 'b0', is_active: true }];
-        route([
-            [/FROM course_access ca\s+JOIN courses c ON c.id = ca.course_id\s+WHERE ca.user_id = \$1/, { rows: [
-                { id: 'ca-1', user_id: USER_ID, course_id: 'course-1', course_name: 'ECU Basics' },
-                { id: 'ca-2', user_id: USER_ID, course_id: 'course-2', course_name: 'Airbags' },
-            ] }],
-            [/FROM device_bindings\s+WHERE course_access_id = \$1 AND is_active = true/, (sql, [id]) => ({ rows: bindings.filter((b) => b.course_access_id === id && b.is_active) })],
-            [/INSERT INTO device_bindings/, (sql, p) => { bindings.push({ course_access_id: p[0], device_id_hash: p[2], device_model: p[4], is_active: true }); return { rows: [{ bound_at: 'now', device_model: p[4] }] }; }],
-        ]);
-        const result = await bindAppPurchasesOnLogin(USER_ID, { deviceIdHash: hashDeviceId(PHONE_A), androidIdHash: null, deviceModel: 'Pixel 8' });
-        expect(result.bound).toEqual(['course-1']);
-        expect(result.refused).toEqual([
-            expect.objectContaining({ course_id: 'course-2', bound_device_model: 'Galaxy A54', message: 'This course is activated on another device. Contact support to change device.' }),
-        ]);
-        expect(bindings.find((b) => b.course_access_id === 'ca-1').device_id_hash).toBe(hashDeviceId(PHONE_A));
-        expect(callsMatching(/^COMMIT$/)).toHaveLength(1);
-    });
-
+// One Android phone per account (login, unbind, checkout): tests/device-licences.test.js
+describe('device header on app requests', () => {
     test('app calls must send the device ID header, and it must be this session\'s device', () => {
         const base = { access: { app_access: true }, client: 'app', binding: { device_id_hash: 'h' }, deviceIdHash: 'h' };
         expect(decideContentAccess({ ...base, deviceHeader: 'missing' })).toMatchObject({ status: 400, code: 'DEVICE_ID_REQUIRED' });
@@ -469,11 +451,13 @@ describe('device lock: first app login, device header, first play', () => {
         ]);
         const run = async (deviceHeader) => {
             const req = mockReq({ headers: { authorization: `Bearer ${token}`, ...(deviceHeader ? { 'x-device-id': deviceHeader } : {}) } });
-            await authenticate(req, mockRes(), jest.fn());
-            return req.user.session.deviceHeader;
+            const res = mockRes();
+            await authenticate(req, res, jest.fn());
+            return req.user ? req.user.session.deviceHeader : statusOf(res);
         };
         expect(await run(PHONE_A)).toBe('match');
-        expect(await run(PHONE_B)).toBe('mismatch');
+        // another phone's ID: refused on every app request, in the app's format
+        expect(await run(PHONE_B)).toBe(403);
         expect(await run(null)).toBe('missing');
     });
 
@@ -487,86 +471,17 @@ describe('device lock: first app login, device header, first play', () => {
         expect(statusOf(res)).toBe(400);
         expect(bodyOf(res).code).toBe('DEVICE_ID_REQUIRED');
     });
-
-    test('the first play in the app on an unbound purchase binds this phone and plays', async () => {
-        const bindings = [];
-        route([
-            [/FROM videos v\s+JOIN courses c/, { rows: [{ id: VIDEO_ID, video_url: 'https://www.youtube.com/watch?v=abc123XYZ00', order_index: 1 }] }],
-            [/FROM course_access\s+WHERE user_id = \$1 AND course_id = \$2/, { rows: [{ id: ACCESS_ID, user_id: USER_ID, app_access: true, web_access: false }] }],
-            [/SELECT device_model FROM user_sessions/, { rows: [{ device_model: 'Pixel 8' }] }],
-            [/FROM device_bindings\s+WHERE course_access_id = \$1 AND is_active = true/, () => ({ rows: bindings.filter((b) => b.is_active) })],
-            [/INSERT INTO device_bindings/, (sql, p) => { bindings.push({ id: 'b1', device_id_hash: p[2], device_model: p[4], is_active: true }); return { rows: [{ bound_at: 'now', device_model: p[4] }] }; }],
-        ]);
-        const res = mockRes();
-        await authorizePlayback(
-            mockReq({
-                params: { courseId: COURSE_ID, videoId: VIDEO_ID },
-                user: { id: USER_ID, role: 'user', sessionId: 'sess-1', session: { client: 'app', deviceIdHash: hashDeviceId(PHONE_A), androidIdHash: null, deviceHeader: 'match' } },
-            }),
-            res,
-            jest.fn()
-        );
-        expect(statusOf(res)).toBe(200);
-        expect(bindings).toEqual([expect.objectContaining({ device_id_hash: hashDeviceId(PHONE_A), device_model: 'Pixel 8' })]);
-    });
 });
 
 // ---------------------------------------------------------------------------
 describe('compatibility with the Courses app (mobile checklist v2)', () => {
-    const PASSWORD = 'Secret123';
-    const userRow = {
-        id: USER_ID, email: 'tech@example.com', password_hash: bcrypt.hashSync(PASSWORD, 4),
-        first_name: 'T', last_name: 'K', role: 'user', is_active: true, user_type: 'student', created_at: '2025-01-01',
-    };
-    const loginWorld = (purchases, bindings) =>
-        route([
-            [USERS_BY_EMAIL, matchUsersByEmail([userRow])],
-            [/FROM course_access ca\s+JOIN courses c ON c.id = ca.course_id\s+WHERE ca.user_id = \$1/, { rows: purchases }],
-            [/FROM device_bindings\s+WHERE course_access_id = \$1 AND is_active = true/, (sql, [id]) => ({ rows: bindings.filter((b) => b.course_access_id === id && b.is_active) })],
-            [/INSERT INTO device_bindings/, (sql, p) => { bindings.push({ course_access_id: p[0], device_id_hash: p[2], device_model: p[4], is_active: true }); return { rows: [{ bound_at: 'now', device_model: p[4] }] }; }],
-        ]);
-    const appLogin = async (deviceId) => {
-        const res = mockRes();
-        await login(mockReq({ body: { email: 'tech@example.com', password: PASSWORD, device_id: deviceId, device_model: 'Galaxy A54' } }), res, jest.fn());
-        return res;
-    };
-    const heldBy = (accessId, phone) => ({ course_access_id: accessId, device_id_hash: hashDeviceId(phone), device_model: 'Pixel 8', bound_at: '2026-12-01T10:00:00Z', is_active: true, id: `b-${accessId}` });
-
-    test('a second phone holding none of the courses is refused at login, in the app\'s format, and no session is created', async () => {
-        loginWorld([{ id: 'ca-1', user_id: USER_ID, course_id: 'course-1', course_name: 'ECU Basics' }], [heldBy('ca-1', PHONE_A)]);
-        const res = await appLogin(PHONE_B);
-        expect(statusOf(res)).toBe(403);
-        expect(bodyOf(res)).toMatchObject({
-            success: false,
-            code: 'DEVICE_MISMATCH',
-            error_code: 'DEVICE_LIMIT_EXCEEDED',
-            message: 'This course is activated on another device. Contact support to change device.',
-            data: { bound_device_model: 'Pixel 8', bound_at: '2026-12-01T10:00:00Z', support_phone: expect.any(String), courses: [{ course_id: 'course-1', course_name: 'ECU Basics' }] },
-        });
-        expect(bodyOf(res).data.token).toBeUndefined();
-        // the phone that owns the course stays logged in
-        expect(callsMatching(/INSERT INTO user_sessions/)).toHaveLength(0);
-        expect(callsMatching(/UPDATE user_sessions/)).toHaveLength(0);
-    });
-
-    test('a second phone that gets at least one course logs in and is told which courses are elsewhere', async () => {
-        loginWorld(
-            [
-                { id: 'ca-1', user_id: USER_ID, course_id: 'course-1', course_name: 'ECU Basics' },
-                { id: 'ca-2', user_id: USER_ID, course_id: 'course-2', course_name: 'Airbags' },
-            ],
-            [heldBy('ca-1', PHONE_A)]
-        );
-        const res = await appLogin(PHONE_B);
-        expect(statusOf(res)).toBe(200);
-        expect(bodyOf(res).data.devices.bound).toEqual(['course-2']);
-        expect(bodyOf(res).data.devices.refused[0]).toMatchObject({ course_id: 'course-1', bound_device_model: 'Pixel 8' });
-        expect(callsMatching(/INSERT INTO user_sessions/)).toHaveLength(1);
-    });
-
-    test('an account with no app purchases logs in from any phone', async () => {
-        loginWorld([], []);
-        expect(statusOf(await appLogin(PHONE_B))).toBe(200);
+    const accountPhone = (phone) => ({
+        id: USER_ID,
+        bound_device_id: null,
+        bound_device_hash: hashDeviceId(phone),
+        bound_android_id_hash: null,
+        bound_device_model: 'Pixel 8',
+        device_bound_at: '2026-12-01T10:00:00Z',
     });
 
     test('playback on another device answers in the app\'s format with the support number', async () => {
@@ -574,7 +489,7 @@ describe('compatibility with the Courses app (mobile checklist v2)', () => {
         route([
             [/FROM videos v\s+JOIN courses c/, { rows: [{ id: VIDEO_ID, video_url: 'https://www.youtube.com/watch?v=abc123XYZ00', order_index: 1 }] }],
             [/FROM course_access\s+WHERE user_id = \$1 AND course_id = \$2/, { rows: [{ id: ACCESS_ID, user_id: USER_ID, app_access: true, web_access: false }] }],
-            [/FROM device_bindings/, { rows: [heldBy(ACCESS_ID, PHONE_A)] }],
+            [/SELECT id, bound_device_id, bound_device_hash/, { rows: [accountPhone(PHONE_A)] }],
         ]);
         const res = mockRes();
         await authorizePlayback(
@@ -595,15 +510,16 @@ describe('compatibility with the Courses app (mobile checklist v2)', () => {
                 [/FROM user_sessions/, { rows: [{ id: 's1', client: 'app', device_id_hash: hashDeviceId(PHONE_A), android_id_hash: null }] }],
             ]);
             const req = mockReq({ headers: { authorization: `Bearer ${token}`, ...(deviceHeader ? { 'x-device-id': deviceHeader } : {}) } });
-            await authenticate(req, mockRes(), jest.fn());
-            return req.user.session.deviceHeader;
+            const res = mockRes();
+            await authenticate(req, res, jest.fn());
+            return req.user ? req.user.session.deviceHeader : statusOf(res);
         };
         afterEach(() => delete process.env.DEVICE_HEADER_GRACE_UNTIL);
 
         test('before the date, a missing header is accepted; a wrong one never is', async () => {
             process.env.DEVICE_HEADER_GRACE_UNTIL = '2999-01-01';
             expect(await headerState(null)).toBe('grace');
-            expect(await headerState(PHONE_B)).toBe('mismatch');
+            expect(await headerState(PHONE_B)).toBe(403);
             const base = { access: { app_access: true }, client: 'app', binding: { device_id_hash: 'h' }, deviceIdHash: 'h' };
             expect(decideContentAccess({ ...base, deviceHeader: 'grace' }).allowed).toBe(true);
         });
@@ -618,9 +534,7 @@ describe('compatibility with the Courses app (mobile checklist v2)', () => {
         test('activation works without the header during the grace period', async () => {
             route([
                 [/FROM course_access\s+WHERE user_id = \$1 AND course_id = \$2/, { rows: [{ id: ACCESS_ID, user_id: USER_ID, app_access: true }] }],
-                [/SELECT device_model FROM user_sessions/, { rows: [{ device_model: 'Pixel 8' }] }],
-                [/FROM device_bindings/, { rows: [] }],
-                [/INSERT INTO device_bindings/, { rows: [{ bound_at: 'now', device_model: 'Pixel 8' }] }],
+                [/SELECT id, bound_device_id, bound_device_hash/, { rows: [accountPhone(PHONE_A)] }],
             ]);
             const res = mockRes();
             await activateCourse(
@@ -628,7 +542,8 @@ describe('compatibility with the Courses app (mobile checklist v2)', () => {
                 res,
                 jest.fn()
             );
-            expect(statusOf(res)).toBe(201);
+            expect(statusOf(res)).toBe(200);
+            expect(bodyOf(res).data.status).toBe('already_activated');
         });
     });
 });

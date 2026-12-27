@@ -76,6 +76,39 @@ const webAddonPriceRule = () =>
             throw new Error("Website add-on price must be 0 or more, or left empty");
         });
 
+// Empty / null = not sold website-only; otherwise the Web licence price
+const webPriceRule = () =>
+    body("web_price")
+        .optional({ values: "undefined" })
+        .custom((value) => {
+            if (value === null || value === "" || isMoney(value)) return true;
+            throw new Error("Web licence price must be 0 or more, or left empty");
+        });
+
+const reasonRule = (message = "Reason must be 500 characters or less") =>
+    body("reason")
+        .optional({ values: "falsy" })
+        .isString()
+        .trim()
+        .isLength({ max: 500 })
+        .withMessage(message);
+
+const overrideRules = () => [
+    body("override")
+        .optional()
+        .isBoolean()
+        .withMessage("override must be true or false")
+        .toBoolean(),
+    body().custom((value) => {
+        if (value?.override === true || value?.override === "true") {
+            if (!value.reason || !String(value.reason).trim()) {
+                throw new Error("Give a reason when going over the reset limit");
+            }
+        }
+        return true;
+    }),
+];
+
 /**
  * Validation rules for user registration
  */
@@ -138,6 +171,7 @@ const createCourseValidation = [
         .withMessage("Slug must be lowercase alphanumeric with hyphens"),
     appPriceRequiredRule(),
     webAddonPriceRule(),
+    webPriceRule(),
     body("description")
         .optional()
         .isString()
@@ -162,6 +196,7 @@ const updateCourseValidation = [
             throw new Error("Price must be 0 or more");
         }),
     webAddonPriceRule(),
+    webPriceRule(),
 ];
 
 /**
@@ -180,6 +215,16 @@ const purchaseCourseValidation = [
         .isBoolean()
         .withMessage("add_web_access must be true or false")
         .toBoolean(),
+    body("licence_type")
+        .optional({ values: "falsy" })
+        .isIn(["web", "android", "both"])
+        .withMessage("Choose a Web, Android or Web + Android licence"),
+    // Checked in full (format, account, other accounts) by deviceBinding.js
+    body("device_id")
+        .optional({ values: "falsy" })
+        .isString()
+        .isLength({ max: 64 })
+        .withMessage("Invalid Device ID"),
 ];
 
 const courseIdParamValidation = [param("id").isUUID().withMessage("Invalid course")];
@@ -190,37 +235,54 @@ const playbackValidation = [
 ];
 
 /**
- * Admin resets the device a purchase is bound to
+ * Admin resets the device a purchase is bound to (now: the account's phone)
  */
 const resetDeviceValidation = [
     param("id").isUUID().withMessage("Invalid purchase"),
-    body("reason")
-        .optional({ values: "falsy" })
+    reasonRule(),
+    ...overrideRules(),
+];
+
+/** Admin unbinds the account's Android phone */
+const unbindDeviceValidation = [
+    param("id").isUUID().withMessage("Invalid user"),
+    reasonRule(),
+    ...overrideRules(),
+];
+
+/** Admin links an account to a phone by its Device ID (DT-XXXX-XXXX-XXXX) */
+const bindDeviceValidation = [
+    param("id").isUUID().withMessage("Invalid user"),
+    body("device_id")
         .isString()
-        .trim()
-        .isLength({ max: 500 })
-        .withMessage("Reason must be 500 characters or less"),
-    body("override")
-        .optional()
-        .isBoolean()
-        .withMessage("override must be true or false")
-        .toBoolean(),
+        .withMessage("Enter the Device ID")
+        .bail()
+        .isLength({ min: 1, max: 64 })
+        .withMessage("Enter the Device ID"),
+    reasonRule(),
+    ...overrideRules(),
+];
+
+/**
+ * Admin edits one purchase: licence (app/web), expiry, revoke/restore.
+ * Every field optional; at least one is required.
+ */
+const updateCourseAccessValidation = [
+    param("id").isUUID().withMessage("Invalid purchase"),
+    body("web_access").optional().isBoolean().withMessage("web_access must be true or false").toBoolean(),
+    body("app_access").optional().isBoolean().withMessage("app_access must be true or false").toBoolean(),
+    body("is_active").optional().isBoolean().withMessage("is_active must be true or false").toBoolean(),
+    body("access_end").optional().isISO8601().withMessage("access_end must be a date"),
     body().custom((value) => {
-        if (value?.override === true || value?.override === "true") {
-            if (!value.reason || !String(value.reason).trim()) {
-                throw new Error("Give a reason when going over the reset limit");
-            }
+        const fields = ["web_access", "app_access", "is_active", "access_end"];
+        if (!value || !fields.some((f) => value[f] !== undefined)) {
+            throw new Error("Nothing to change");
+        }
+        if (value.web_access === false && value.app_access === false) {
+            throw new Error("A purchase needs website or Android access (or revoke it instead)");
         }
         return true;
     }),
-];
-
-const updateCourseAccessValidation = [
-    param("id").isUUID().withMessage("Invalid purchase"),
-    body("web_access")
-        .isBoolean()
-        .withMessage("web_access must be true or false")
-        .toBoolean(),
 ];
 
 /**
@@ -496,9 +558,19 @@ const grantCourseAccessValidation = [
         .isBoolean()
         .withMessage("web_access must be true or false")
         .toBoolean(),
+    body("app_access")
+        .optional()
+        .isBoolean()
+        .withMessage("app_access must be true or false")
+        .toBoolean(),
     body().custom((value) => {
         if (!value || (!value.user_id && !value.email)) {
             throw new Error("Select a user or enter an email address");
+        }
+        const web = value.web_access === true || value.web_access === "true";
+        const app = !(value.app_access === false || value.app_access === "false");
+        if (!web && !app) {
+            throw new Error("Give website access, Android access, or both");
         }
         return true;
     }),
@@ -660,6 +732,8 @@ module.exports = {
     courseIdParamValidation,
     playbackValidation,
     resetDeviceValidation,
+    unbindDeviceValidation,
+    bindDeviceValidation,
     updateCourseAccessValidation,
     createVideoValidation,
     updateVideoValidation,

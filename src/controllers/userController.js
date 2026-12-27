@@ -1,5 +1,5 @@
 const bcrypt = require("bcryptjs");
-const { query } = require("../config/database");
+const { query, getClient } = require("../config/database");
 const { normalizeImageUrl } = require("../utils/helpers");
 const { protectLesson } = require("../utils/lessonAccess");
 const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
@@ -7,7 +7,14 @@ const {
     resolveCourseAccess,
     accessSummary,
     sessionChannel,
+    licenceTypeOf,
 } = require("../utils/courseEntitlement");
+const {
+    getAccountDevice,
+    bindAppSessionIfUnbound,
+    checkCheckoutDevice,
+    publicBinding,
+} = require("../utils/deviceBinding");
 
 /**
  * Get current user profile
@@ -185,11 +192,26 @@ const deleteProfilePicture = async (req, res, next) => {
 };
 
 /**
- * Get user's enrolled courses
+ * Get user's enrolled courses (the app's "Sync purchases")
+ *
+ * In the app, an account with an Android licence but no phone yet (e.g. an
+ * admin grant) is bound to this phone here, as a login would have done.
+ * can_play_here: website needs web_access; the app needs app_access and this
+ * phone to be the account's phone.
  */
 const getUserCourses = async (req, res, next) => {
     try {
         const channel = sessionChannel(req.user);
+        let binding = null;
+        if (channel.client === "app") {
+            binding =
+                (await getAccountDevice(query, req.user.id)) ||
+                (await bindAppSessionIfUnbound(getClient, req.user, "app_sync"));
+        }
+        const onThisDevice =
+            channel.client === "app" &&
+            Boolean(binding && channel.deviceIdHash && binding.device_id_hash === channel.deviceIdHash);
+
         const result = await query(
             `SELECT
                 c.id,
@@ -199,6 +221,7 @@ const getUserCourses = async (req, res, next) => {
                 c.price,
                 c.app_price,
                 c.web_addon_price,
+                c.web_price,
                 c.cover_image,
                 ca.id AS access_id,
                 ca.access_start,
@@ -211,35 +234,86 @@ const getUserCourses = async (req, res, next) => {
                     THEN true
                     ELSE false
                 END as has_valid_access,
-                (db.id IS NOT NULL) AS device_activated,
-                db.device_model AS activated_device_model,
-                db.bound_at AS device_bound_at,
-                COALESCE(db.device_id_hash = $2, false) AS activated_on_this_device
+                u.bound_device_hash IS NOT NULL AS account_device_bound,
+                u.bound_device_model,
+                u.device_bound_at
              FROM course_access ca
              JOIN courses c ON ca.course_id = c.id
-             LEFT JOIN device_bindings db ON db.course_access_id = ca.id AND db.is_active
+             JOIN users u ON u.id = ca.user_id
              WHERE ca.user_id = $1 AND ca.is_active = true
              ORDER BY ca.created_at DESC`,
-            [req.user.id, channel.deviceIdHash]
+            [req.user.id]
         );
 
-        // can_play_here: website needs web_access; the app needs app_access and
-        // this device to be the purchase's device (or not yet activated:
-        // the app then calls POST /courses/:id/activate)
-        const courses = result.rows.map((course) => ({
-            ...course,
-            cover_image: normalizeImageUrl(course.cover_image),
-            can_play_here:
-                course.has_valid_access &&
-                (channel.client === "app"
-                    ? course.app_access && course.activated_on_this_device
-                    : course.web_access),
-            ...(channel.client === "app" ? {} : { activated_on_this_device: undefined }),
-        }));
+        const courses = result.rows.map(
+            ({ account_device_bound, bound_device_model, device_bound_at, ...course }) => {
+                const activated = Boolean(course.app_access && account_device_bound);
+                return {
+                    ...course,
+                    cover_image: normalizeImageUrl(course.cover_image),
+                    licence_type: licenceTypeOf(course),
+                    device_activated: activated,
+                    activated_device_model: activated ? bound_device_model : null,
+                    device_bound_at: activated ? device_bound_at : null,
+                    ...(channel.client === "app"
+                        ? { activated_on_this_device: Boolean(course.app_access && onThisDevice) }
+                        : {}),
+                    can_play_here:
+                        course.has_valid_access &&
+                        (channel.client === "app"
+                            ? Boolean(course.app_access && onThisDevice)
+                            : course.web_access),
+                };
+            }
+        );
 
         res.json({
             success: true,
             data: courses,
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * GET /api/users/device
+ * The account's Android phone, for checkout (auto-fill) and the profile.
+ */
+const getMyDevice = async (req, res, next) => {
+    try {
+        res.json({ success: true, data: publicBinding(await getAccountDevice(query, req.user.id)) });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * POST /api/users/device/check  { device_id }
+ * Checkout pre-check for an Android licence, before payment: the Device ID
+ * is well-formed, has logged in to this account in the app, isn't linked to
+ * another account, and matches the account's phone if it has one. The
+ * purchase repeats the same check.
+ */
+const checkMyDevice = async (req, res, next) => {
+    try {
+        const result = await checkCheckoutDevice(query, req.user.id, req.body?.device_id);
+        if (!result.ok) {
+            return res.status(result.code === "DEVICE_IN_USE" || result.code === "DEVICE_ID_DIFFERENT" ? 409 : 400).json({
+                success: false,
+                code: result.code,
+                message: result.message,
+                data: publicBinding(result.binding),
+            });
+        }
+        res.json({
+            success: true,
+            data: {
+                status: result.status,
+                device_id: result.device?.deviceId || result.binding?.device_id || null,
+                device_model: result.device?.deviceModel || result.binding?.device_model || null,
+                ...publicBinding(result.binding),
+            },
         });
     } catch (error) {
         next(error);
@@ -663,6 +737,8 @@ module.exports = {
     updateProfilePicture,
     deleteProfilePicture,
     getUserCourses,
+    getMyDevice,
+    checkMyDevice,
     getCourseProgress,
     getUserDashboard,
     acceptTerms,

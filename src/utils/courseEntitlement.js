@@ -2,8 +2,9 @@
  * Who may play a course's paid lessons, and where.
  *
  * - Website session: needs an active purchase with web_access.
- * - App session: needs an active purchase with app_access, activated on this
- *   device (device_bindings). One device per purchase; first device wins.
+ * - App session: needs an active purchase with app_access, on the account's
+ *   bound Android phone (users.bound_device_hash, see utils/deviceBinding.js).
+ *   One phone per account.
  * - Admins may play everything; the first lesson (order_index 0) is a free
  *   preview everywhere.
  *
@@ -13,8 +14,12 @@
  * keep playing in them.
  */
 
-const DEVICE_MISMATCH_MESSAGE =
-    "This course is activated on another device. Contact support to change device.";
+const { getAccountDevice } = require("./deviceBinding");
+
+// The Courses app shows this as "Account already linked to another device"
+const ACCOUNT_LINKED_MESSAGE =
+    "This account is already linked to another device. Please contact support.";
+const DEVICE_MISMATCH_MESSAGE = ACCOUNT_LINKED_MESSAGE;
 
 const ALLOW = Object.freeze({ allowed: true });
 
@@ -55,7 +60,7 @@ const deny = (status, code, message) => ({ allowed: false, status, code, message
  * @param {boolean} p.isPreview   the free first lesson
  * @param {object|null} p.access  active course_access row (app_access, web_access)
  * @param {'web'|'app'} p.client
- * @param {object|null} p.binding active device_bindings row (app only)
+ * @param {object|null} p.binding the account's bound phone (deviceBinding.toBinding), app only
  * @param {string|null} p.deviceIdHash  this session's device
  * @param {string|null} p.androidIdHash this session's ANDROID_ID hash
  * @param {'match'|'mismatch'|'missing'} p.deviceHeader X-Device-Id vs the session's device
@@ -87,10 +92,10 @@ const decideContentAccess = ({
             return deny(409, "NOT_ACTIVATED", "Activate this course on this device first.");
         }
         if (deviceIdHash && binding.device_id_hash === deviceIdHash) return ALLOW;
-        // Same phone after a reinstall (new app UUID, same ANDROID_ID): the app
-        // calls activate, which rebinds without an admin reset
+        // Same phone after a reinstall (new Device ID, same ANDROID_ID): the
+        // next app login rebinds without an admin
         if (androidIdHash && binding.android_id_hash && binding.android_id_hash === androidIdHash) {
-            return deny(409, "NOT_ACTIVATED", "Activate this course on this device again.");
+            return deny(409, "NOT_ACTIVATED", "Log in to the app again to use this phone.");
         }
         return deny(403, "DEVICE_MISMATCH", DEVICE_MISMATCH_MESSAGE);
     }
@@ -112,11 +117,18 @@ const sessionChannel = (user) =>
     user?.session?.client === "app"
         ? {
               client: "app",
+              deviceId: user.session.deviceId || null,
               deviceIdHash: user.session.deviceIdHash || null,
               androidIdHash: user.session.androidIdHash || null,
               deviceHeader: user.session.deviceHeader || "missing",
           }
-        : { client: "web", deviceIdHash: null, androidIdHash: null, deviceHeader: "not_applicable" };
+        : {
+              client: "web",
+              deviceId: null,
+              deviceIdHash: null,
+              androidIdHash: null,
+              deviceHeader: "not_applicable",
+          };
 
 /**
  * The user's current purchase of a course, or null.
@@ -135,14 +147,13 @@ const getActiveCourseAccess = async (run, userId, courseId, { forUpdate = false 
     return result.rows[0] || null;
 };
 
-const getActiveBinding = async (run, courseAccessId) => {
-    const result = await run(
-        `SELECT id, device_id_hash, android_id_hash, device_model, bound_at, last_seen_at
-         FROM device_bindings
-         WHERE course_access_id = $1 AND is_active = true`,
-        [courseAccessId]
-    );
-    return result.rows[0] || null;
+/** 'web' | 'android' | 'both' for a purchase, null without one. */
+const licenceTypeOf = (access) => {
+    if (!access) return null;
+    if (access.app_access && access.web_access) return "both";
+    if (access.app_access) return "android";
+    if (access.web_access) return "web";
+    return null;
 };
 
 /**
@@ -154,7 +165,7 @@ const resolveCourseAccess = async (run, user, courseId) => {
     const isAdmin = user?.role === "admin";
     const access = user ? await getActiveCourseAccess(run, user.id, courseId) : null;
     const binding =
-        access && channel.client === "app" ? await getActiveBinding(run, access.id) : null;
+        access && channel.client === "app" ? await getAccountDevice(run, user.id) : null;
     const decision = decideContentAccess({
         isAdmin,
         isPreview: false,
@@ -174,6 +185,7 @@ const resolveCourseAccess = async (run, user, courseId) => {
  */
 const accessSummary = ({ access, binding, channel, decision }) => ({
     has_access: Boolean(access),
+    licence_type: licenceTypeOf(access),
     app_access: Boolean(access?.app_access),
     web_access: Boolean(access?.web_access),
     can_play_here: decision.allowed,
@@ -183,13 +195,14 @@ const accessSummary = ({ access, binding, channel, decision }) => ({
 });
 
 module.exports = {
+    ACCOUNT_LINKED_MESSAGE,
     DEVICE_MISMATCH_MESSAGE,
+    licenceTypeOf,
     deviceErrorBody,
     supportPhone,
     decideContentAccess,
     sessionChannel,
     getActiveCourseAccess,
-    getActiveBinding,
     resolveCourseAccess,
     accessSummary,
 };

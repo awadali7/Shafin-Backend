@@ -5,6 +5,7 @@ const { normalizeImageUrl } = require("../utils/helpers");
 const { createNotification } = require("./notificationController");
 const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
 const { normalizePhone, findUserByPhone } = require("../utils/phone");
+const { parseDtDeviceId } = require("../utils/deviceIdentity");
 const {
     ADMIN_RESET_TTL_HOURS,
     SETUP_TTL_HOURS,
@@ -431,6 +432,7 @@ const getAllUsers = async (req, res, next) => {
                 "u.last_name ILIKE $1",
                 "CONCAT_WS(' ', u.first_name, u.last_name) ILIKE $1",
                 "u.phone ILIKE $1",
+                "u.bound_device_id ILIKE $1",
             ];
             // A full mobile number in any format finds its stored form
             const phone = normalizePhone(search);
@@ -443,7 +445,13 @@ const getAllUsers = async (req, res, next) => {
             const canonical = canonicalEmail(search);
             if (canonical) {
                 searchParams.push(canonical);
-                conditions.push("u.email = $2");
+                conditions.push(`u.email = $${searchParams.length}`);
+            }
+            // A Device ID pasted with spaces or in lower case
+            const deviceId = parseDtDeviceId(search);
+            if (deviceId) {
+                searchParams.push(deviceId);
+                conditions.push(`u.bound_device_id = $${searchParams.length}`);
             }
             searchWhere = ` AND (${conditions.join(" OR ")})`;
         }
@@ -496,6 +504,11 @@ const getAllUsers = async (req, res, next) => {
                 u.created_at,
                 u.course_terms_accepted_at,
                 u.product_terms_accepted_at,
+                -- The account's Android phone
+                u.bound_device_id,
+                u.bound_device_model,
+                u.device_bound_at,
+                (u.bound_device_hash IS NOT NULL) AS device_bound,
                 -- Course KYC (kyc_verifications)
                 ck.status                  AS course_kyc_status,
                 ck.upgraded_to_business    AS course_kyc_is_business,
