@@ -6,6 +6,7 @@ const {
 const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
 const {
     PricingError,
+    assertPayableOnline,
     licenceOptions,
     priceLicenceCheckout,
     priceWebAddonUpgrade,
@@ -554,6 +555,7 @@ const purchaseCourse = async (req, res, next) => {
                 });
             }
 
+            assertPayableOnline(upgrade);
             const order = await createCourseOrder(client, userId, course, upgrade);
             await client.query("COMMIT");
             return res.status(201).json({
@@ -586,7 +588,9 @@ const purchaseCourse = async (req, res, next) => {
         if (!emailVerified) return refuseUnverified();
 
         // Total comes from the database prices, never from the client
-        const pricing = priceLicenceCheckout(course, { licenceType, includeWebAddon });
+        const pricing = assertPayableOnline(
+            priceLicenceCheckout(course, { licenceType, includeWebAddon })
+        );
 
         // Check user type and course terms
         const userCheck = await client.query(

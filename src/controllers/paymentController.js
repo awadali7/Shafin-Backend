@@ -1,6 +1,11 @@
 const crypto = require("crypto");
 const { getClient } = require("../config/database");
-const { getRazorpayClient } = require("../config/razorpay");
+const {
+    getRazorpayClient,
+    MIN_PAYMENT_PAISE,
+    BELOW_MINIMUM_MESSAGE,
+    razorpayErrorReason,
+} = require("../config/razorpay");
 const { createNotification } = require("./notificationController");
 const {
     grantPaidCourseOrder,
@@ -164,8 +169,18 @@ const createRazorpayOrder = async (req, res, next) => {
             });
         }
 
-        const razorpay = getRazorpayClient();
         const amount = toPaise(order.total);
+        // Razorpay would refuse it (orders made before this check, shop items under ₹1)
+        if (amount < MIN_PAYMENT_PAISE) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({
+                success: false,
+                code: "AMOUNT_BELOW_MINIMUM",
+                message: BELOW_MINIMUM_MESSAGE,
+            });
+        }
+
+        const razorpay = getRazorpayClient();
 
         // If we already created a Razorpay order and stored it, reuse it
         if (
@@ -219,6 +234,16 @@ const createRazorpayOrder = async (req, res, next) => {
         try {
             await client.query("ROLLBACK");
         } catch {}
+        // Razorpay said no: pass its reason on instead of "Server Error"
+        const reason = razorpayErrorReason(error);
+        if (reason) {
+            console.error("Razorpay refused the order:", error);
+            return res.status(502).json({
+                success: false,
+                code: "PAYMENT_PROVIDER_ERROR",
+                message: `The payment could not be started: ${reason}`,
+            });
+        }
         next(error);
     } finally {
         client.release();

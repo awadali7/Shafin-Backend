@@ -57,12 +57,16 @@ const appDeviceRules = () => [
 const isMoney = (value) =>
     value !== null && value !== "" && !Number.isNaN(Number(value)) && Number(value) >= 0;
 
+// Razorpay's minimum payment is ₹1, so a course price between 0 and 1 could
+// never be paid. 0 stays allowed (not sold online / website included free).
+const isCoursePrice = (value) => isMoney(value) && (Number(value) === 0 || Number(value) >= 1);
+
 // Required on create. Older clients still send `price`; it means the app price.
 const appPriceRequiredRule = () =>
     body("app_price").custom((value, { req }) => {
         const price = value ?? req.body.price;
-        if (!isMoney(price)) {
-            throw new Error("App price is required and must be 0 or more");
+        if (!isCoursePrice(price)) {
+            throw new Error("Android licence price is required and must be 0 or at least ₹1");
         }
         return true;
     });
@@ -72,8 +76,8 @@ const webAddonPriceRule = () =>
     body("web_addon_price")
         .optional({ values: "undefined" })
         .custom((value) => {
-            if (value === null || value === "" || isMoney(value)) return true;
-            throw new Error("Website add-on price must be 0 or more, or left empty");
+            if (value === null || value === "" || isCoursePrice(value)) return true;
+            throw new Error("Web add-on price must be 0 or at least ₹1, or left empty");
         });
 
 // Empty / null = not sold website-only; otherwise the Web licence price
@@ -81,8 +85,8 @@ const webPriceRule = () =>
     body("web_price")
         .optional({ values: "undefined" })
         .custom((value) => {
-            if (value === null || value === "" || isMoney(value)) return true;
-            throw new Error("Web licence price must be 0 or more, or left empty");
+            if (value === null || value === "" || isCoursePrice(value)) return true;
+            throw new Error("Web licence price must be 0 or at least ₹1, or left empty");
         });
 
 const reasonRule = (message = "Reason must be 500 characters or less") =>
@@ -186,14 +190,14 @@ const updateCourseValidation = [
     body("app_price")
         .optional()
         .custom((value) => {
-            if (isMoney(value)) return true;
-            throw new Error("App price must be 0 or more");
+            if (isCoursePrice(value)) return true;
+            throw new Error("Android licence price must be 0 or at least ₹1");
         }),
     body("price")
         .optional()
         .custom((value) => {
-            if (isMoney(value)) return true;
-            throw new Error("Price must be 0 or more");
+            if (isCoursePrice(value)) return true;
+            throw new Error("Price must be 0 or at least ₹1");
         }),
     webAddonPriceRule(),
     webPriceRule(),

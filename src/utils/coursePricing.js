@@ -14,6 +14,8 @@
  *   > 0          -> 'paid'      Web + Android costs app_price + add-on
  */
 
+const { MIN_PAYMENT_PAISE, BELOW_MINIMUM_MESSAGE } = require("../config/razorpay");
+
 const LICENCE_TYPES = Object.freeze(["web", "android", "both"]);
 
 const toPaise = (value) => Math.round(Number(value) * 100);
@@ -159,9 +161,21 @@ const priceWebAddonUpgrade = (course) => {
     };
 };
 
+/**
+ * A checkout that goes to Razorpay must be at least ₹1. Throws a PricingError
+ * (400 AMOUNT_BELOW_MINIMUM) before any order is created.
+ */
+const assertPayableOnline = (pricing) => {
+    if (toPaise(pricing.total) < MIN_PAYMENT_PAISE) {
+        throw new PricingError(BELOW_MINIMUM_MESSAGE, "AMOUNT_BELOW_MINIMUM");
+    }
+    return pricing;
+};
+
 module.exports = {
     LICENCE_TYPES,
     PricingError,
+    assertPayableOnline,
     webOption,
     licenceOptions,
     priceLicenceCheckout,

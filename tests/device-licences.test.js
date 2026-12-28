@@ -36,6 +36,8 @@ const {
 } = require('../src/controllers/deviceController');
 const {
     purchaseCourseValidation,
+    createCourseValidation,
+    updateCourseValidation,
     updateCourseAccessValidation,
     bindDeviceValidation,
     grantCourseAccessValidation,
@@ -459,6 +461,35 @@ describe('checkout: licence type and Android Device ID', () => {
     test('validation: licence_type must be web, android or both', async () => {
         const result = await runValidation(purchaseCourseValidation, mockReq({ params: { id: COURSE_ID }, body: { licence_type: 'ios' } }));
         expect(result.array().map((e) => e.path)).toContain('licence_type');
+    });
+
+    test.each([
+        ['₹0.99', '0.99'],
+        ['₹0 (not sold online)', '0.00'],
+    ])('refused before any order: an Android licence of %s is under Razorpay\'s ₹1 minimum', async (label, appPrice) => {
+        shopWorld({ course: { ...COURSE, price: appPrice, app_price: appPrice } });
+        const res = await buy({ licence_type: 'android', device_id: PHONE_A });
+        expect(statusOf(res)).toBe(400);
+        expect(bodyOf(res).code).toBe('AMOUNT_BELOW_MINIMUM');
+        expect(bodyOf(res).message).toContain('₹1');
+        expect(callsMatching(/INSERT INTO orders/)).toHaveLength(0);
+    });
+
+    test('exactly ₹1 can be bought', async () => {
+        shopWorld({ course: { ...COURSE, price: '1.00', app_price: '1.00' } });
+        expect(statusOf(await buy({ licence_type: 'android', device_id: PHONE_A }))).toBe(201);
+    });
+
+    test('admin course prices must be 0 or at least ₹1', async () => {
+        const errorsFor = async (chains, body, params = {}) =>
+            (await runValidation(chains, mockReq({ params, body }))).array().map((e) => e.path);
+        const course = { name: 'ECU Programming', slug: 'ecu-programming' };
+        expect(await errorsFor(createCourseValidation, { ...course, app_price: '0.99' })).toContain('app_price');
+        expect(await errorsFor(createCourseValidation, { ...course, app_price: '1500', web_price: '0.5' })).toContain('web_price');
+        expect(await errorsFor(createCourseValidation, { ...course, app_price: '1500', web_addon_price: '0.50' })).toContain('web_addon_price');
+        expect(await errorsFor(createCourseValidation, { ...course, app_price: '0', web_addon_price: '0', web_price: '1' })).toEqual([]);
+        expect(await errorsFor(updateCourseValidation, { app_price: '0.99' }, { id: COURSE_ID })).toContain('app_price');
+        expect(await errorsFor(updateCourseValidation, { app_price: '1' }, { id: COURSE_ID })).toEqual([]);
     });
 
     test('pre-check before payment says what will happen', async () => {
