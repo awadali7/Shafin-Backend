@@ -364,43 +364,52 @@ const sendAppAccessRejectedEmail = async (
     return await sendEmail(userEmail, subject, html);
 };
 
+// "desktop - Chrome on Windows", escaped; sessions saved without details still read sensibly
+const describeLoginDevice = (info) =>
+    `${escapeHtml(info?.deviceType || "Device")} - ${escapeHtml(
+        info?.browser || "Unknown browser"
+    )} on ${escapeHtml(info?.os || "Unknown OS")}`;
+
 /**
  * Send multiple device login warning email
+ *
+ * @param {object} currentDevice getDeviceInfo() of the new login
+ * @param {object[]} previousDevices ended user_sessions rows:
+ *   { device_info (JSONB), ip_address, last_activity }
  */
 const sendMultipleDeviceWarningEmail = async (
     userEmail,
     userName,
     currentDevice,
-    previousDevices
+    previousDevices = []
 ) => {
     const subject = "⚠️ New Device Login Detected";
     const deviceList = previousDevices
-        .map(
-            (device) => `
+        .map((session) => {
+            const lastActive = session.last_activity
+                ? new Date(session.last_activity).toLocaleString()
+                : "unknown";
+            return `
         <li>
-            <strong>${device.deviceInfo.deviceType}</strong> - ${
-                device.deviceInfo.browser
-            } on ${device.deviceInfo.os}<br>
-            <small>IP: ${device.ipAddress} | Last active: ${new Date(
-                device.last_activity
-            ).toLocaleString()}</small>
+            <strong>${describeLoginDevice(session.device_info)}</strong><br>
+            <small>IP: ${escapeHtml(session.ip_address || "unknown")} | Last active: ${escapeHtml(
+                lastActive
+            )}</small>
         </li>
-    `
-        )
+    `;
+        })
         .join("");
 
     const html = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
             <h2 style="color: #B00000;">⚠️ New Device Login Detected</h2>
-            <p>Hi ${userName},</p>
+            <p>Hi ${escapeHtml(userName)},</p>
             <p>We detected a login from a new device. Your previous session has been logged out for security.</p>
             
             <div style="background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin: 20px 0;">
                 <h3 style="margin-top: 0; color: #856404;">New Login Details:</h3>
                 <p>
-                    <strong>Device:</strong> ${currentDevice.deviceType} - ${
-        currentDevice.browser
-    } on ${currentDevice.os}<br>
+                    <strong>Device:</strong> ${describeLoginDevice(currentDevice)}<br>
                     <strong>Time:</strong> ${new Date().toLocaleString()}
                 </p>
             </div>
