@@ -328,10 +328,11 @@ const approveRequest = async (req, res, next) => {
             ]
         );
 
-        // Auto-unlock first video for the user
+        // Auto-unlock the first video (by position: numbering may start at 1)
         const firstVideoResult = await client.query(
             `SELECT id FROM videos
-             WHERE course_id = $1 AND order_index = 0 AND is_active = true
+             WHERE course_id = $1 AND is_active = true
+             ORDER BY order_index
              LIMIT 1`,
             [request.course_id]
         );

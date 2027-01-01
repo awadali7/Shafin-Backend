@@ -5,8 +5,9 @@
  * - App session: needs an active purchase with app_access, on the account's
  *   bound Android phone (users.bound_device_hash, see utils/deviceBinding.js).
  *   One phone per account.
- * - Admins may play everything; the first lesson (order_index 0) is a free
- *   preview everywhere.
+ * - Admins may play everything; the course's introduction (its first lesson
+ *   by position, see utils/lessonAccess.js) is a free preview everywhere.
+ * - Free courses (courses.is_free): every lesson, for everyone, anywhere.
  *
  * A session is an app session only if it was created by an app login that
  * sent a device_id (user_sessions.client = 'app'). Old app builds that send
@@ -57,7 +58,8 @@ const deny = (status, code, message) => ({ allowed: false, status, code, message
  * Pure decision (unit tested).
  * @param {object} p
  * @param {boolean} p.isAdmin
- * @param {boolean} p.isPreview   the free first lesson
+ * @param {boolean} p.isPreview   the course's introduction (free preview)
+ * @param {boolean} p.isFree      the course is free
  * @param {object|null} p.access  active course_access row (app_access, web_access)
  * @param {'web'|'app'} p.client
  * @param {object|null} p.binding the account's bound phone (deviceBinding.toBinding), app only
@@ -68,6 +70,7 @@ const deny = (status, code, message) => ({ allowed: false, status, code, message
 const decideContentAccess = ({
     isAdmin = false,
     isPreview = false,
+    isFree = false,
     access = null,
     client = "web",
     binding = null,
@@ -75,7 +78,7 @@ const decideContentAccess = ({
     androidIdHash = null,
     deviceHeader = "missing",
 }) => {
-    if (isAdmin || isPreview) return ALLOW;
+    if (isAdmin || isPreview || isFree) return ALLOW;
     if (!access) return deny(403, "NO_ACCESS", "You don't have access to this course.");
 
     if (client === "app") {
@@ -159,8 +162,10 @@ const licenceTypeOf = (access) => {
 /**
  * Everything a lesson endpoint needs to decide what to send this caller for
  * a course's paid lessons.
+ * @param {object} [options]
+ * @param {boolean} [options.isFree] the course is free (everything plays)
  */
-const resolveCourseAccess = async (run, user, courseId) => {
+const resolveCourseAccess = async (run, user, courseId, { isFree = false } = {}) => {
     const channel = sessionChannel(user);
     const isAdmin = user?.role === "admin";
     const access = user ? await getActiveCourseAccess(run, user.id, courseId) : null;
@@ -169,6 +174,7 @@ const resolveCourseAccess = async (run, user, courseId) => {
     const decision = decideContentAccess({
         isAdmin,
         isPreview: false,
+        isFree,
         access,
         client: channel.client,
         binding,
@@ -176,15 +182,17 @@ const resolveCourseAccess = async (run, user, courseId) => {
         androidIdHash: channel.androidIdHash,
         deviceHeader: channel.deviceHeader,
     });
-    return { channel, isAdmin, access, binding, decision };
+    return { channel, isAdmin, isFree, access, binding, decision };
 };
 
 /**
  * Access summary returned with lesson lists, so clients can explain a lock
  * ("plays in the app", "activate on this device") instead of guessing.
  */
-const accessSummary = ({ access, binding, channel, decision }) => ({
+const accessSummary = ({ access, binding, channel, decision, isFree = false }) => ({
     has_access: Boolean(access),
+    is_free: Boolean(isFree),
+    access_status: courseAccessStatus({ isFree, access, client: channel.client }),
     licence_type: licenceTypeOf(access),
     app_access: Boolean(access?.app_access),
     web_access: Boolean(access?.web_access),
@@ -193,6 +201,42 @@ const accessSummary = ({ access, binding, channel, decision }) => ({
     client: channel.client,
     device_activated: channel.client === "app" ? Boolean(binding) : undefined,
 });
+
+/**
+ * What a course list shows for a course (course list badges):
+ *   'free'          free course, everything open to everyone
+ *   'purchased'     bought, and the purchase plays here (website or app)
+ *   'intro_only'    bought for the other platform (e.g. an Android licence
+ *                   seen on the website): only the introduction plays here
+ *   'not_purchased' not bought: the introduction is a free preview
+ * @param {object} p
+ * @param {boolean} p.isFree
+ * @param {object|null} p.access the active purchase (app_access, web_access)
+ * @param {'web'|'app'} p.client
+ */
+const courseAccessStatus = ({ isFree = false, access = null, client = "web" }) => {
+    if (isFree) return "free";
+    if (!access) return "not_purchased";
+    const playsHere = client === "app" ? access.app_access : access.web_access;
+    return playsHere ? "purchased" : "intro_only";
+};
+
+/**
+ * The user's active purchase of each course, by course id (the same row
+ * getActiveCourseAccess picks: latest access_end).
+ * @returns {Promise<Map<string, object>>}
+ */
+const getActiveAccessByCourse = async (run, userId) => {
+    const result = await run(
+        `SELECT DISTINCT ON (course_id) course_id, app_access, web_access
+         FROM course_access
+         WHERE user_id = $1 AND is_active = true
+           AND CURRENT_TIMESTAMP BETWEEN access_start AND access_end
+         ORDER BY course_id, access_end DESC`,
+        [userId]
+    );
+    return new Map(result.rows.map((row) => [row.course_id, row]));
+};
 
 module.exports = {
     ACCOUNT_LINKED_MESSAGE,
@@ -205,4 +249,6 @@ module.exports = {
     getActiveCourseAccess,
     resolveCourseAccess,
     accessSummary,
+    courseAccessStatus,
+    getActiveAccessByCourse,
 };

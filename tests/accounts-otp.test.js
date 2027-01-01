@@ -330,7 +330,7 @@ describe('verifying the email of an existing account', () => {
 describe('purchases belong to a verified account', () => {
     const world = ({ verified }) =>
         route([
-            [/SELECT id, name, price, app_price, web_addon_price, web_price FROM courses/, { rows: [{ id: COURSE_ID, name: 'ECU', price: '5000.00', app_price: '5000.00', web_addon_price: '5000.00' }] }],
+            [/SELECT id, name, price, app_price, web_addon_price, web_price, is_free FROM courses/, { rows: [{ id: COURSE_ID, name: 'ECU', price: '5000.00', app_price: '5000.00', web_addon_price: '5000.00' }] }],
             [/SELECT id, web_access FROM course_access/, { rows: [] }],
             [/SELECT email_verified FROM users/, { rows: [{ email_verified: verified }] }],
             [/SELECT user_type, course_terms_accepted_at FROM users/, { rows: [{ user_type: 'business_owner', course_terms_accepted_at: '2026-01-01' }] }],

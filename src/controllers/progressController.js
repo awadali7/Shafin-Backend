@@ -1,5 +1,15 @@
 const { query, getClient } = require("../config/database");
 const { issueCertificate, verifyUrl } = require("../utils/certificates");
+const { introOrderIndex, isIntroLesson, isLessonUnlocked } = require("../utils/lessonAccess");
+
+// A lesson + its course's free flag + the order_index of the course's
+// introduction (its first lesson by position)
+const LESSON_WITH_RULES = `SELECT v.id, v.course_id, v.order_index, c.name as course_name, c.is_free,
+                (SELECT MIN(v2.order_index) FROM videos v2
+                 WHERE v2.course_id = v.course_id AND v2.is_active = true) AS intro_order_index
+             FROM videos v
+             JOIN courses c ON v.course_id = c.id
+             WHERE v.id = $1 AND v.is_active = true`;
 
 /**
  * Mark video as watched
@@ -10,13 +20,7 @@ const markVideoWatched = async (req, res, next) => {
         const userId = req.user.id;
 
         // Get video details
-        const videoResult = await query(
-            `SELECT v.id, v.course_id, v.order_index, c.name as course_name
-             FROM videos v
-             JOIN courses c ON v.course_id = c.id
-             WHERE v.id = $1 AND v.is_active = true`,
-            [videoId]
-        );
+        const videoResult = await query(LESSON_WITH_RULES, [videoId]);
 
         if (videoResult.rows.length === 0) {
             return res.status(404).json({
@@ -35,9 +39,10 @@ const markVideoWatched = async (req, res, next) => {
             [userId, video.course_id]
         );
 
-        // First video is always accessible, others require access
-        const isFirstVideo = video.order_index === 0;
-        if (!isFirstVideo && accessCheck.rows.length === 0) {
+        // The introduction and free courses are open to everyone; other
+        // lessons need a purchase
+        const isIntro = isIntroLesson(video, video.intro_order_index);
+        if (!isIntro && video.is_free !== true && accessCheck.rows.length === 0) {
             return res.status(403).json({
                 success: false,
                 message: "You don't have access to this course",
@@ -110,13 +115,7 @@ const unlockNextVideo = async (req, res, next) => {
         const userId = req.user.id;
 
         // Get current video details
-        const videoResult = await client.query(
-            `SELECT v.id, v.course_id, v.order_index, c.name as course_name
-             FROM videos v
-             JOIN courses c ON v.course_id = c.id
-             WHERE v.id = $1 AND v.is_active = true`,
-            [videoId]
-        );
+        const videoResult = await client.query(LESSON_WITH_RULES, [videoId]);
 
         if (videoResult.rows.length === 0) {
             await client.query("ROLLBACK");
@@ -136,7 +135,8 @@ const unlockNextVideo = async (req, res, next) => {
             [userId, currentVideo.course_id]
         );
 
-        if (accessCheck.rows.length === 0) {
+        // Free course: every lesson is open, no purchase needed
+        if (accessCheck.rows.length === 0 && currentVideo.is_free !== true) {
             await client.query("ROLLBACK");
             return res.status(403).json({
                 success: false,
@@ -163,12 +163,13 @@ const unlockNextVideo = async (req, res, next) => {
             });
         }
 
-        // Get next video
+        // Next video by position: lesson numbers can have gaps (1, 2, 7, 10)
         const nextVideoResult = await client.query(
             `SELECT id FROM videos
-             WHERE course_id = $1 AND order_index = $2 AND is_active = true
+             WHERE course_id = $1 AND order_index > $2 AND is_active = true
+             ORDER BY order_index
              LIMIT 1`,
-            [currentVideo.course_id, currentVideo.order_index + 1]
+            [currentVideo.course_id, currentVideo.order_index]
         );
 
         if (nextVideoResult.rows.length === 0) {
@@ -263,15 +264,22 @@ const getCourseProgress = async (req, res, next) => {
             progressMap[row.video_id] = row;
         });
 
+        // Free course: every lesson open
+        const courseResult = await query("SELECT is_free FROM courses WHERE id = $1", [courseId]);
+        const isFree = courseResult.rows[0]?.is_free === true;
+        const hasAccess = accessCheck.rows.length > 0;
+        // The introduction is the first lesson by position
+        const introIndex = introOrderIndex(videosResult.rows);
+
         // Build progress data
         const videos = videosResult.rows.map((video) => {
             const progress = progressMap[video.id];
-            const isFirstVideo = video.order_index === 0;
-            const hasAccess = accessCheck.rows.length > 0;
-
-            // First video is always unlocked if user has access
-            const isUnlocked =
-                isFirstVideo || (hasAccess && progress?.is_unlocked);
+            const isUnlocked = isLessonUnlocked({
+                isIntro: isIntroLesson(video, introIndex),
+                isFree,
+                owns: hasAccess,
+                progressUnlocked: progress?.is_unlocked,
+            });
 
             return {
                 video_id: video.id,
@@ -293,6 +301,7 @@ const getCourseProgress = async (req, res, next) => {
             success: true,
             data: {
                 has_access: accessCheck.rows.length > 0,
+                is_free: isFree,
                 access: accessCheck.rows[0] || null,
                 videos,
                 progress: {

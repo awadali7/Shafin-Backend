@@ -172,8 +172,20 @@ const assertPayableOnline = (pricing) => {
     return pricing;
 };
 
+/**
+ * Can a paid course actually be bought? It needs an Android or Website
+ * licence of at least ₹1 (a course with every price 0 is a free course).
+ */
+const hasPayableLicence = (course) => {
+    const androidPaise = toPaise(appPriceOf(course));
+    const web = webPriceOf(course);
+    const webPaise = web === null ? 0 : toPaise(web);
+    return androidPaise >= MIN_PAYMENT_PAISE || webPaise >= MIN_PAYMENT_PAISE;
+};
+
 module.exports = {
     LICENCE_TYPES,
+    hasPayableLicence,
     PricingError,
     assertPayableOnline,
     webOption,

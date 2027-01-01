@@ -108,7 +108,12 @@ const ensureRequiredSchema = async () => {
                     EXISTS (
                         SELECT 1 FROM information_schema.columns
                         WHERE table_name = 'course_orders' AND column_name = 'licence_type'
-                    ) AS has_order_licence
+                    ) AS has_order_licence,
+                    (
+                        SELECT COUNT(*) = 3 FROM information_schema.columns
+                        WHERE table_name = 'courses'
+                          AND column_name IN ('category', 'languages', 'is_free')
+                    ) AS has_course_catalogue
             `);
             const {
                 has_bindings,
@@ -119,6 +124,7 @@ const ensureRequiredSchema = async () => {
                 has_device_audit,
                 has_account_device,
                 has_order_licence,
+                has_course_catalogue,
             } = appAccessSchema.rows[0];
             if (!has_certificates) {
                 throw new Error(
@@ -141,6 +147,12 @@ const ensureRequiredSchema = async () => {
             if (!has_otps || !has_user_phone) {
                 throw new Error(
                     "Database is missing migrations/user_accounts_email_phone_otp.sql. Run it, then start the server."
+                );
+            }
+            // Course category / languages / free courses: every course list reads them
+            if (!has_course_catalogue) {
+                throw new Error(
+                    "Database is missing migrations/course_category_language_free.sql. Run it, then start the server."
                 );
             }
         })().catch((error) => {

@@ -1,7 +1,12 @@
 const bcrypt = require("bcryptjs");
 const { query, getClient } = require("../config/database");
 const { normalizeImageUrl } = require("../utils/helpers");
-const { protectLesson } = require("../utils/lessonAccess");
+const {
+    protectLesson,
+    introOrderIndex,
+    isIntroLesson,
+    isLessonUnlocked,
+} = require("../utils/lessonAccess");
 const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
 const {
     resolveCourseAccess,
@@ -223,6 +228,9 @@ const getUserCourses = async (req, res, next) => {
                 c.web_addon_price,
                 c.web_price,
                 c.cover_image,
+                c.category,
+                c.languages,
+                c.is_free,
                 ca.id AS access_id,
                 ca.access_start,
                 ca.access_end,
@@ -250,6 +258,8 @@ const getUserCourses = async (req, res, next) => {
                 const activated = Boolean(course.app_access && account_device_bound);
                 return {
                     ...course,
+                    languages: course.languages || [],
+                    is_free: course.is_free === true,
                     cover_image: normalizeImageUrl(course.cover_image),
                     licence_type: licenceTypeOf(course),
                     device_activated: activated,
@@ -328,14 +338,9 @@ const getCourseProgress = async (req, res, next) => {
         const { courseId } = req.params;
         const userId = req.user.id;
 
-        // Owns the course, and may its paid lessons play here?
-        const resolved = await resolveCourseAccess(query, req.user, courseId);
-        const hasAccess = Boolean(resolved.access);
-        const canPlayHere = resolved.decision.allowed;
-
         // Get course info
         const courseResult = await query(
-            "SELECT id, name, slug FROM courses WHERE id = $1",
+            "SELECT id, name, slug, is_free FROM courses WHERE id = $1",
             [courseId]
         );
 
@@ -345,6 +350,12 @@ const getCourseProgress = async (req, res, next) => {
                 message: "Course not found",
             });
         }
+        const isFree = courseResult.rows[0].is_free === true;
+
+        // Owns the course, and may its paid lessons play here?
+        const resolved = await resolveCourseAccess(query, req.user, courseId, { isFree });
+        const hasAccess = Boolean(resolved.access);
+        const canPlayHere = resolved.decision.allowed;
 
         // Get all videos
         const videosResult = await query(
@@ -369,24 +380,29 @@ const getCourseProgress = async (req, res, next) => {
             progressMap[row.video_id] = row;
         });
 
-        // Determine which videos are accessible
+        // Determine which videos are accessible. The introduction is the
+        // first lesson by position; a free course has every lesson open.
+        const introIndex = introOrderIndex(videosResult.rows);
         const videos = videosResult.rows.map((video) => {
             const progress = progressMap[video.id];
-            const isFirstVideo = video.order_index === 0;
-
-            // First video is always unlocked if user has access OR if no access (free preview)
-            const isUnlocked =
-                isFirstVideo || (hasAccess && progress?.is_unlocked);
+            const isIntro = isIntroLesson(video, introIndex);
+            const isUnlocked = isLessonUnlocked({
+                isIntro,
+                isFree,
+                owns: hasAccess,
+                progressUnlocked: progress?.is_unlocked,
+            });
 
             return protectLesson(
                 {
                     ...video,
+                    is_intro: isIntro,
                     is_watched: progress?.is_watched || false,
                     is_unlocked: isUnlocked,
                     watched_at: progress?.watched_at || null,
                     unlocked_at: progress?.unlocked_at || null,
                 },
-                { hasAccess: canPlayHere, isAdmin: req.user.role === "admin" }
+                { hasAccess: canPlayHere, isAdmin: req.user.role === "admin", isIntro, isFree }
             );
         });
 

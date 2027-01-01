@@ -163,10 +163,12 @@ describe('who may play paid lessons (decideContentAccess)', () => {
 
 // ---------------------------------------------------------------------------
 describe('playback authorization endpoint', () => {
-    const playbackWorld = ({ webAccess, binding = null, orderIndex = 1 }) =>
+    // introIndex: the course's first lesson by position; isFree: a free course
+    const playbackWorld = ({ webAccess, binding = null, orderIndex = 1, introIndex = 0, isFree = false, owns = true }) =>
         route([
+            [/intro_order_index/, { rows: [{ is_free: isFree, intro_order_index: introIndex }] }],
             [/FROM videos v\s+JOIN courses c/, { rows: [{ id: VIDEO_ID, video_url: 'https://www.youtube.com/watch?v=abc123XYZ00', order_index: orderIndex }] }],
-            [/FROM course_access/, { rows: [{ id: ACCESS_ID, user_id: USER_ID, app_access: true, web_access: webAccess }] }],
+            [/FROM course_access/, { rows: owns ? [{ id: ACCESS_ID, user_id: USER_ID, app_access: true, web_access: webAccess }] : [] }],
             [/SELECT id, bound_device_id, bound_device_hash/, { rows: binding ? [{ id: USER_ID, bound_device_hash: binding.device_id_hash, bound_android_id_hash: binding.android_id_hash, bound_device_model: binding.device_model }] : [] }],
         ]);
     const play = async (session) => {
@@ -208,6 +210,22 @@ describe('playback authorization endpoint', () => {
         playbackWorld({ webAccess: false, orderIndex: 0 });
         expect(statusOf(await play({ client: 'web' }))).toBe(200);
     });
+
+    test('the introduction is the first lesson by position, even when numbering starts at 1', async () => {
+        playbackWorld({ webAccess: false, owns: false, orderIndex: 1, introIndex: 1 });
+        expect(statusOf(await play({ client: 'web' }))).toBe(200);
+
+        // Lesson 2 of that course is not the introduction
+        playbackWorld({ webAccess: false, owns: false, orderIndex: 2, introIndex: 1 });
+        expect(statusOf(await play({ client: 'web' }))).toBe(403);
+    });
+
+    test('a free course plays every lesson without a purchase, website and app (no device lock)', async () => {
+        playbackWorld({ webAccess: false, owns: false, orderIndex: 5, isFree: true });
+        expect(statusOf(await play({ client: 'web' }))).toBe(200);
+        playbackWorld({ webAccess: false, owns: false, orderIndex: 5, isFree: true });
+        expect(statusOf(await play({ client: 'app', deviceIdHash: hashDeviceId(PHONE_B), deviceHeader: 'missing' }))).toBe(200);
+    });
 });
 
 // ---------------------------------------------------------------------------
@@ -221,7 +239,7 @@ describe('checkout', () => {
     });
     const checkoutWorld = ({ addon = '1500.00', owned = null, verified = true } = {}) =>
         route([
-            [/SELECT id, name, price, app_price, web_addon_price, web_price FROM courses/, { rows: [coursesRow(addon)] }],
+            [/SELECT id, name, price, app_price, web_addon_price, web_price, is_free FROM courses/, { rows: [coursesRow(addon)] }],
             [/SELECT id, web_access FROM course_access/, { rows: owned ? [owned] : [] }],
             [/SELECT email_verified FROM users/, { rows: [{ email_verified: verified }] }],
             [/SELECT user_type, course_terms_accepted_at FROM users/, { rows: [{ user_type: 'business_owner', course_terms_accepted_at: '2026-01-01' }] }],

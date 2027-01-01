@@ -1,6 +1,7 @@
 const { body, param } = require("express-validator");
 const { DEVICE_ID_PATTERN, ANDROID_ID_PATTERN } = require("./deviceIdentity");
 const { normalizePhone } = require("./phone");
+const { categoryProblem, languagesProblem } = require("./courseCatalogue");
 
 /**
  * Optional mobile number; stored normalized (+919876543210) by the controller.
@@ -89,6 +90,31 @@ const webPriceRule = () =>
             throw new Error("Web licence price must be 0 or at least ₹1, or left empty");
         });
 
+// Category, languages and the Free switch (Course Create / Edit)
+const courseCatalogueRules = () => [
+    body("category")
+        .optional({ values: "undefined" })
+        .custom((value) => {
+            if (value !== null && typeof value === "object") throw new Error("Category must be text");
+            const problem = categoryProblem(value);
+            if (problem) throw new Error(problem);
+            return true;
+        }),
+    body("languages")
+        .optional({ values: "undefined" })
+        .custom((value) => {
+            const problem = languagesProblem(value);
+            if (problem) throw new Error(problem);
+            return true;
+        }),
+    body("is_free")
+        .optional({ values: "undefined" })
+        .custom((value) => {
+            if ([true, false, "true", "false", "1", "0", 1, 0].includes(value)) return true;
+            throw new Error("is_free must be true or false");
+        }),
+];
+
 const reasonRule = (message = "Reason must be 500 characters or less") =>
     body("reason")
         .optional({ values: "falsy" })
@@ -176,6 +202,7 @@ const createCourseValidation = [
     appPriceRequiredRule(),
     webAddonPriceRule(),
     webPriceRule(),
+    ...courseCatalogueRules(),
     body("description")
         .optional()
         .isString()
@@ -201,6 +228,7 @@ const updateCourseValidation = [
         }),
     webAddonPriceRule(),
     webPriceRule(),
+    ...courseCatalogueRules(),
 ];
 
 /**

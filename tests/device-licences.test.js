@@ -370,7 +370,7 @@ describe('checkout: licence type and Android Device ID', () => {
             users: [user, ...others],
             sessions,
             extraRoutes: [
-                [/SELECT id, name, price, app_price, web_addon_price, web_price FROM courses/, { rows: [course] }],
+                [/SELECT id, name, price, app_price, web_addon_price, web_price, is_free FROM courses/, { rows: [course] }],
                 [/SELECT id, web_access FROM course_access/, { rows: [] }],
                 [/SELECT email_verified FROM users/, { rows: [{ email_verified: true }] }],
                 [/SELECT user_type, course_terms_accepted_at FROM users/, { rows: [{ user_type: 'business_owner', course_terms_accepted_at: '2026-01-01' }] }],

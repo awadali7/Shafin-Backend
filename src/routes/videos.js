@@ -13,6 +13,7 @@ const {
     playbackValidation,
 } = require("../utils/validators");
 const validate = require("../middleware/validate");
+const { safeUploadName } = require("../utils/helpers");
 
 // Keyed by the logged-in user (these routes run after authenticate), so
 // carrier NAT sharing one IP doesn't lock out other customers.
@@ -43,8 +44,9 @@ const storage = multer.diskStorage({
         cb(null, pdfsDir);
     },
     filename: (req, file, cb) => {
-        const uniqueName = `${uuidv4()}-${file.originalname}`;
-        cb(null, uniqueName);
+        // Letters, digits, . - _ only: the link then needs no escaping (the
+        // original name is still shown to students)
+        cb(null, safeUploadName(uuidv4(), file.originalname));
     },
 });
 

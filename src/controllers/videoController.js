@@ -1,6 +1,12 @@
 const { query, getClient } = require("../config/database");
-const { formatVideoEmbedUrl, detectVideoPlatform, getPublicUrl } = require("../utils/helpers");
-const { protectLesson } = require("../utils/lessonAccess");
+const { formatVideoEmbedUrl, detectVideoPlatform, withLessonPdfUrls } = require("../utils/helpers");
+const {
+    protectLesson,
+    introOrderIndex,
+    isIntroLesson,
+    isLessonUnlocked,
+    getLessonRules,
+} = require("../utils/lessonAccess");
 const {
     resolveCourseAccess,
     accessSummary,
@@ -23,7 +29,7 @@ const getCourseVideos = async (req, res, next) => {
 
         // Check if course exists
         const courseCheck = await query(
-            "SELECT id, name FROM courses WHERE id = $1 AND is_active = true",
+            "SELECT id, name, is_free FROM courses WHERE id = $1 AND is_active = true",
             [courseId]
         );
 
@@ -33,6 +39,8 @@ const getCourseVideos = async (req, res, next) => {
                 message: "Course not found",
             });
         }
+        // Free course: every lesson, PDF and note open to everyone
+        const isFree = courseCheck.rows[0].is_free === true;
 
         // Get all videos
         const videosResult = await query(
@@ -52,14 +60,16 @@ const getCourseVideos = async (req, res, next) => {
         );
 
         // If user is authenticated, check access and progress
-        let videos = videosResult.rows;
+        let videos = videosResult.rows.map(withLessonPdfUrls);
         const isAdmin = req.user?.role === "admin";
+        // The introduction is the first lesson by position (free preview)
+        const introIndex = introOrderIndex(videos);
         let accessInfo = null;
 
         if (userId) {
             // Owns the course? May its paid lessons play here (website with
             // web_access, or the app on the purchase's device)?
-            const resolved = await resolveCourseAccess(query, req.user, courseId);
+            const resolved = await resolveCourseAccess(query, req.user, courseId, { isFree });
             accessInfo = accessSummary(resolved);
             const hasAccess = Boolean(resolved.access);
             const canPlayHere = resolved.decision.allowed;
@@ -80,32 +90,43 @@ const getCourseVideos = async (req, res, next) => {
             // Determine which videos are accessible
             videos = videos.map((video) => {
                 const progress = progressMap[video.id];
-                const isFirstVideo = video.order_index === 0;
+                const isIntro = isIntroLesson(video, introIndex);
 
-                // First video is always unlocked if user has access OR if no access (free preview)
-                const isUnlocked =
-                    isFirstVideo || (hasAccess && progress?.is_unlocked);
+                // Intro: always. Free course: every lesson. Owners: as their progress unlocks.
+                const isUnlocked = isLessonUnlocked({
+                    isIntro,
+                    isFree,
+                    owns: hasAccess,
+                    progressUnlocked: progress?.is_unlocked,
+                });
 
                 return protectLesson(
                     {
                         ...video,
+                        is_intro: isIntro,
                         is_watched: progress?.is_watched || false,
                         is_unlocked: isUnlocked,
                         is_locked: !isUnlocked,
                     },
-                    { hasAccess: canPlayHere, isAdmin }
+                    { hasAccess: canPlayHere, isAdmin, isIntro, isFree }
                 );
             });
         } else {
-            // For unauthenticated users, only first video is unlocked
-            videos = videos.map((video) =>
-                protectLesson({
-                    ...video,
-                    is_watched: false,
-                    is_unlocked: video.order_index === 0,
-                    is_locked: video.order_index !== 0,
-                })
-            );
+            // Visitors: the introduction, or every lesson of a free course
+            videos = videos.map((video) => {
+                const isIntro = isIntroLesson(video, introIndex);
+                const isUnlocked = isLessonUnlocked({ isIntro, isFree });
+                return protectLesson(
+                    {
+                        ...video,
+                        is_intro: isIntro,
+                        is_watched: false,
+                        is_unlocked: isUnlocked,
+                        is_locked: !isUnlocked,
+                    },
+                    { isIntro, isFree }
+                );
+            });
         }
 
         res.json({
@@ -115,6 +136,7 @@ const getCourseVideos = async (req, res, next) => {
                 videos,
                 // Why paid lessons are or aren't playable here (null for visitors)
                 access: accessInfo,
+                is_free: isFree,
             },
         });
     } catch (error) {
@@ -156,17 +178,20 @@ const getVideoById = async (req, res, next) => {
             });
         }
 
-        const video = videoResult.rows[0];
-        const isFirstVideo = video.order_index === 0;
+        const video = withLessonPdfUrls(videoResult.rows[0]);
+        // Free course? Which lesson is the introduction (first by position)?
+        const { isFree, introIndex } = await getLessonRules(query, courseId);
+        const isIntro = isIntroLesson(video, introIndex);
 
         // Check access if user is authenticated
         let hasAccess = false;
         let canPlayHere = false;
         let accessInfo = null;
-        let isUnlocked = isFirstVideo; // First video is always unlocked for preview
+        // The introduction (free preview) and every lesson of a free course
+        let isUnlocked = isLessonUnlocked({ isIntro, isFree });
 
         if (userId) {
-            const resolved = await resolveCourseAccess(query, req.user, courseId);
+            const resolved = await resolveCourseAccess(query, req.user, courseId, { isFree });
             accessInfo = accessSummary(resolved);
             hasAccess = Boolean(resolved.access);
             canPlayHere = resolved.decision.allowed;
@@ -179,12 +204,12 @@ const getVideoById = async (req, res, next) => {
                     [userId, videoId]
                 );
 
-                if (progressResult.rows.length > 0) {
-                    isUnlocked = progressResult.rows[0].is_unlocked;
-                } else if (isFirstVideo) {
-                    // First video should be auto-unlocked when access is granted
-                    isUnlocked = true;
-                }
+                isUnlocked = isLessonUnlocked({
+                    isIntro,
+                    isFree,
+                    owns: true,
+                    progressUnlocked: progressResult.rows[0]?.is_unlocked,
+                });
             }
         }
 
@@ -193,12 +218,14 @@ const getVideoById = async (req, res, next) => {
             data: protectLesson(
                 {
                     ...video,
+                    is_intro: isIntro,
+                    is_free: isFree,
                     has_access: hasAccess,
                     access: accessInfo,
                     is_unlocked: isUnlocked,
                     is_locked: !isUnlocked,
                 },
-                { hasAccess: canPlayHere, isAdmin: req.user?.role === "admin" }
+                { hasAccess: canPlayHere, isAdmin: req.user?.role === "admin", isIntro, isFree }
             ),
         });
     } catch (error) {
@@ -258,18 +285,16 @@ const createVideo = async (req, res, next) => {
         
         console.log(`[VIDEO CREATE] Detected platform: ${platform}, Original URL: ${video_url}, Formatted: ${formattedUrl}`);
 
-        // Process uploaded PDF files
-        // Use public URL (frontend domain) for PDFs so they're accessible via public domain
-        const publicUrl = getPublicUrl();
-        // Ensure clean URL (remove commas, trailing slashes)
-        const cleanPublicUrl = publicUrl ? publicUrl.split(',')[0].trim().replace(/\/+$/, '') : '';
+        // Process uploaded PDF files. Saved as /uploads/pdfs/... paths: the
+        // backend serves them, and lesson responses add its address
+        // (withLessonPdfUrls), so a domain change never breaks them again.
         let pdfsArray = [];
 
         // Handle uploaded PDF files
         if (req.files && req.files.length > 0) {
             pdfsArray = req.files.map((file) => ({
                 name: file.originalname,
-                url: `${cleanPublicUrl}/uploads/pdfs/${file.filename}`,
+                url: `/uploads/pdfs/${file.filename}`,
             }));
         }
 
@@ -310,7 +335,7 @@ const createVideo = async (req, res, next) => {
         res.status(201).json({
             success: true,
             message: "Video created successfully",
-            data: result.rows[0],
+            data: withLessonPdfUrls(result.rows[0]),
         });
     } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
@@ -387,18 +412,16 @@ const updateVideo = async (req, res, next) => {
             }
         }
 
-        // Process uploaded PDF files
-        // Use public URL (frontend domain) for PDFs so they're accessible via public domain
-        const publicUrl = getPublicUrl();
-        // Ensure clean URL (remove commas, trailing slashes)
-        const cleanPublicUrl = publicUrl ? publicUrl.split(',')[0].trim().replace(/\/+$/, '') : '';
+        // Process uploaded PDF files. Saved as /uploads/pdfs/... paths: the
+        // backend serves them, and lesson responses add its address
+        // (withLessonPdfUrls), so a domain change never breaks them again.
         let pdfsArray = null;
 
         // Handle uploaded PDF files
         if (req.files && req.files.length > 0) {
             pdfsArray = req.files.map((file) => ({
                 name: file.originalname,
-                url: `${cleanPublicUrl}/uploads/pdfs/${file.filename}`,
+                url: `/uploads/pdfs/${file.filename}`,
             }));
         }
 
@@ -492,7 +515,7 @@ const updateVideo = async (req, res, next) => {
         res.json({
             success: true,
             message: "Video updated successfully",
-            data: result.rows[0],
+            data: withLessonPdfUrls(result.rows[0]),
         });
     } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
@@ -559,6 +582,9 @@ const authorizePlayback = async (req, res, next) => {
             return res.status(404).json({ success: false, message: "Video not found" });
         }
         const video = videoResult.rows[0];
+        // Free course: plays for everyone. The introduction: free preview.
+        const { isFree, introIndex } = await getLessonRules(query, courseId);
+        const isPreview = isIntroLesson(video, introIndex);
 
         const channel = sessionChannel(req.user);
         const access = await getActiveCourseAccess(query, req.user.id, courseId);
@@ -572,14 +598,16 @@ const authorizePlayback = async (req, res, next) => {
             channel.deviceHeader === "match" &&
             access?.app_access &&
             !binding &&
-            video.order_index !== 0
+            !isPreview &&
+            !isFree
         ) {
             binding = await bindAppSessionIfUnbound(getClient, req.user, "playback");
         }
 
         const decision = decideContentAccess({
             isAdmin: req.user.role === "admin",
-            isPreview: video.order_index === 0,
+            isPreview,
+            isFree,
             access,
             client: channel.client,
             binding,

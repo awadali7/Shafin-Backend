@@ -7,7 +7,7 @@ const fs = require("fs");
 const { v4: uuidv4 } = require("uuid");
 const courseController = require("../controllers/courseController");
 const deviceController = require("../controllers/deviceController");
-const { authenticate, isAdmin } = require("../middleware/auth");
+const { authenticate, optionalAuthenticate, isAdmin } = require("../middleware/auth");
 const {
     createCourseValidation,
     updateCourseValidation,
@@ -83,10 +83,12 @@ const uploadCourseImage = multer({
     },
 });
 
-// Public routes
-router.get("/", courseController.getAllCourses);
-router.get("/featured/list", courseController.getFeaturedCourses); // Must be before /:slug
-router.get("/:slug", courseController.getCourseBySlug);
+// Public routes. A login is optional: with one, each course says whether the
+// caller bought it (access_status: free / purchased / intro_only / not_purchased).
+// GET / filters by ?category= and ?language=
+router.get("/", optionalAuthenticate, courseController.getAllCourses);
+router.get("/featured/list", optionalAuthenticate, courseController.getFeaturedCourses); // Must be before /:slug
+router.get("/:slug", optionalAuthenticate, courseController.getCourseBySlug);
 
 // Create JSON parser instance (only for JSON requests)
 const jsonParser = express.json({ limit: "50mb" });

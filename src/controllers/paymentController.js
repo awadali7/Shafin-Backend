@@ -7,6 +7,7 @@ const {
     razorpayErrorReason,
 } = require("../config/razorpay");
 const { createNotification } = require("./notificationController");
+const { getSiteUrl } = require("../utils/helpers");
 const {
     grantPaidCourseOrder,
     courseGrantNotification,
@@ -67,9 +68,8 @@ async function grantDigitalEntitlementsForOrder(
     try {
         const userRes = await client.query(`SELECT email, first_name FROM users WHERE id = $1`, [userId]);
         const user = userRes.rows[0];
-        const frontendUrl = process.env.FRONTEND_URL
-            ? process.env.FRONTEND_URL.split(",")[0].trim()
-            : "http://localhost:3000";
+        // Same website address as every other email link (www., see getSiteUrl)
+        const frontendUrl = getSiteUrl();
 
         for (const item of itemsRes.rows) {
             if (item.product_extra_info_id) {

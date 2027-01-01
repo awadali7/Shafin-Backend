@@ -3,7 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const { v4: uuidv4 } = require("uuid");
 const { sendProductExtraInfoEmail } = require("../config/email");
-const { generateSlug } = require("../utils/helpers");
+const { generateSlug, getSiteUrl } = require("../utils/helpers");
 
 const getSchemaMismatchMessage = (error) => {
     if (error?.code === "42P01") {
@@ -29,13 +29,8 @@ const toPublicAssetUrl = (relativePath) => {
     return `${baseUrl}/${normalizedPath}`;
 };
 
-const getFrontendUrl = () => {
-    if (process.env.FRONTEND_URL) {
-        return process.env.FRONTEND_URL.split(",")[0].trim();
-    }
-
-    return "http://localhost:3000";
-};
+// Same website address as every other email link (www., see getSiteUrl)
+const getFrontendUrl = () => getSiteUrl();
 
 const buildAccessUrl = (slug) => {
     return `${getFrontendUrl()}/product-extra-info/${slug}`;

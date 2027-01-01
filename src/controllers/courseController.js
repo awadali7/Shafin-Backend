@@ -7,18 +7,56 @@ const { canonicalEmail, findUsersByEmail } = require("../utils/userEmail");
 const {
     PricingError,
     assertPayableOnline,
+    hasPayableLicence,
     licenceOptions,
     priceLicenceCheckout,
     priceWebAddonUpgrade,
 } = require("../utils/coursePricing");
 const { checkCheckoutDevice } = require("../utils/deviceBinding");
+const {
+    sessionChannel,
+    courseAccessStatus,
+    getActiveAccessByCourse,
+} = require("../utils/courseEntitlement");
+const {
+    normalizeCategory,
+    normalizeLanguages,
+    parseFlag,
+    courseListFilters,
+} = require("../utils/courseCatalogue");
+
+// Columns every course response carries (lists, detail, create, update)
+const COURSE_COLUMNS = `id, name, slug, description, price, app_price, web_addon_price, web_price,
+                cover_image, icon_name, is_featured, category, languages, is_free, created_at`;
 
 // What each licence costs, so the course page doesn't redo the arithmetic
 const withLicenceOptions = (course) => ({
     ...course,
+    languages: course.languages || [],
+    is_free: course.is_free === true,
     cover_image: normalizeImageUrl(course.cover_image),
     licence_options: licenceOptions(course),
 });
+
+/**
+ * Adds access_status (free / purchased / intro_only / not_purchased) for the
+ * caller: course list badges. Visitors: free or not_purchased.
+ */
+const withAccessStatus = async (req, courses) => {
+    const channel = sessionChannel(req.user);
+    const owned = req.user ? await getActiveAccessByCourse(query, req.user.id) : new Map();
+    return courses.map((course) => ({
+        ...course,
+        access_status: courseAccessStatus({
+            isFree: course.is_free === true,
+            access: owned.get(course.id) || null,
+            client: channel.client,
+        }),
+    }));
+};
+
+// The list depends on who asks (access_status): never cache it shared
+const personalised = (res) => res.set({ "Cache-Control": "private, no-cache", Vary: "Authorization" });
 const {
     SETUP_TTL_HOURS,
     issuePasswordToken,
@@ -30,33 +68,26 @@ const fs = require("fs");
 const { v4: uuidv4 } = require("uuid");
 
 /**
- * Get all courses (public)
+ * Get all courses (public). Optional filters: ?category=...&language=...
+ * (case-insensitive exact names). With a login, each course says whether the
+ * caller bought it (access_status).
  */
 const getAllCourses = async (req, res, next) => {
     try {
+        const filters = courseListFilters(req.query);
         const result = await query(
-            `SELECT 
-                id,
-                name,
-                slug,
-                description,
-                price,
-                app_price,
-                web_addon_price,
-                web_price,
-                cover_image,
-                icon_name,
-                is_featured,
-                created_at,
+            `SELECT
+                ${COURSE_COLUMNS},
                 (SELECT COUNT(*) FROM videos WHERE course_id = courses.id AND is_active = true) as video_count
              FROM courses
-             WHERE is_active = true
-             ORDER BY created_at DESC`
+             WHERE is_active = true${filters.conditions.map((c) => ` AND ${c}`).join("")}
+             ORDER BY created_at DESC`,
+            filters.params
         );
 
-        // Normalize image URLs before returning
-        const courses = result.rows.map(withLicenceOptions);
+        const courses = await withAccessStatus(req, result.rows.map(withLicenceOptions));
 
+        personalised(res);
         res.json({
             success: true,
             data: courses,
@@ -72,18 +103,8 @@ const getAllCourses = async (req, res, next) => {
 const getFeaturedCourses = async (req, res, next) => {
     try {
         const result = await query(
-            `SELECT 
-                id,
-                name,
-                slug,
-                description,
-                price,
-                app_price,
-                web_addon_price,
-                web_price,
-                cover_image,
-                icon_name,
-                created_at,
+            `SELECT
+                ${COURSE_COLUMNS},
                 (SELECT COUNT(*) FROM videos WHERE course_id = courses.id AND is_active = true) as video_count
              FROM courses
              WHERE is_active = true AND is_featured = true
@@ -91,9 +112,9 @@ const getFeaturedCourses = async (req, res, next) => {
              LIMIT 6`
         );
 
-        // Normalize image URLs before returning
-        const courses = result.rows.map(withLicenceOptions);
+        const courses = await withAccessStatus(req, result.rows.map(withLicenceOptions));
 
+        personalised(res);
         res.json({
             success: true,
             data: courses,
@@ -111,7 +132,7 @@ const getCourseBySlug = async (req, res, next) => {
         const { slug } = req.params;
 
         const result = await query(
-            `SELECT id, name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, is_featured, created_at
+            `SELECT ${COURSE_COLUMNS}
              FROM courses
              WHERE slug = $1 AND is_active = true
              LIMIT 1`,
@@ -125,9 +146,11 @@ const getCourseBySlug = async (req, res, next) => {
             });
         }
 
+        const [course] = await withAccessStatus(req, [withLicenceOptions(result.rows[0])]);
+        personalised(res);
         res.json({
             success: true,
-            data: withLicenceOptions(result.rows[0]),
+            data: course,
         });
     } catch (error) {
         next(error);
@@ -149,9 +172,26 @@ const createCourse = async (req, res, next) => {
         } = req.body;
         // app_price is the course price now; older clients send `price`.
         // courses.price is kept equal to app_price for course cards and old app builds.
-        const appPrice = Number(req.body.app_price ?? req.body.price ?? 0);
-        const webAddonPrice = normalizeAddonPrice(req.body.web_addon_price);
-        const webPrice = normalizeAddonPrice(req.body.web_price);
+        let appPrice = Number(req.body.app_price ?? req.body.price ?? 0);
+        let webAddonPrice = normalizeAddonPrice(req.body.web_addon_price);
+        let webPrice = normalizeAddonPrice(req.body.web_price);
+        const category = normalizeCategory(req.body.category) ?? null;
+        const languages = normalizeLanguages(req.body.languages) ?? [];
+
+        // Free course: every lesson open to everyone, every price 0.
+        // Paid course: must have a licence a customer can pay for (₹1+).
+        const isFree = parseFlag(req.body.is_free) === true;
+        if (isFree) {
+            appPrice = 0;
+            webAddonPrice = 0;
+            webPrice = 0;
+        } else if (!hasPayableLicence({ app_price: appPrice, web_price: webPrice })) {
+            return res.status(400).json({
+                success: false,
+                code: "NO_PRICE",
+                message: "Set an Android or Website price of at least ₹1, or mark the course as free.",
+            });
+        }
 
         // Handle cover image - supports multiple formats:
         // 1. File upload via multipart/form-data (req.file)
@@ -223,9 +263,10 @@ const createCourse = async (req, res, next) => {
         }
 
         const result = await query(
-            `INSERT INTO courses (name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, is_featured, created_by)
-             VALUES ($1, $2, $3, $4, $4, $5, $10, $6, $7, $8, $9)
-             RETURNING id, name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, is_featured, created_at`,
+            `INSERT INTO courses (name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, is_featured, created_by,
+                                  category, languages, is_free)
+             VALUES ($1, $2, $3, $4, $4, $5, $10, $6, $7, $8, $9, $11, $12, $13)
+             RETURNING ${COURSE_COLUMNS}`,
             [
                 name,
                 finalSlug,
@@ -234,17 +275,16 @@ const createCourse = async (req, res, next) => {
                 webAddonPrice ?? null,
                 cover_image,
                 icon_name || null,
-                is_featured || false,
+                parseFlag(is_featured) || false,
                 req.user.id,
                 webPrice ?? null,
+                category,
+                languages,
+                isFree,
             ]
         );
 
-        // Normalize image URL before returning
-        const course = {
-            ...result.rows[0],
-            cover_image: normalizeImageUrl(result.rows[0].cover_image),
-        };
+        const course = withLicenceOptions(result.rows[0]);
 
         res.status(201).json({
             success: true,
@@ -271,11 +311,16 @@ const updateCourse = async (req, res, next) => {
             cover_image,
         } = req.body;
         // app_price wins; older clients send `price` (same meaning)
-        const appPrice = req.body.app_price ?? req.body.price;
+        let appPrice = req.body.app_price ?? req.body.price;
+        let webAddonPrice = normalizeAddonPrice(req.body.web_addon_price);
+        let webPrice = normalizeAddonPrice(req.body.web_price);
+        const isFree = parseFlag(req.body.is_free);
+        const category = normalizeCategory(req.body.category);
+        const languages = normalizeLanguages(req.body.languages);
 
         // Check if course exists
         const existingCourse = await query(
-            "SELECT id FROM courses WHERE id = $1",
+            "SELECT id, is_free, price, app_price, web_price FROM courses WHERE id = $1",
             [id]
         );
         if (existingCourse.rows.length === 0) {
@@ -283,6 +328,36 @@ const updateCourse = async (req, res, next) => {
                 success: false,
                 message: "Course not found",
             });
+        }
+        const current = existingCourse.rows[0];
+
+        // Free: every price 0. Still paid after this update: it must keep a
+        // licence a customer can pay for (₹1+).
+        const freeAfter = isFree ?? current.is_free === true;
+        if (freeAfter) {
+            if (isFree === true || appPrice !== undefined) appPrice = 0;
+            if (isFree === true || webAddonPrice !== undefined) webAddonPrice = 0;
+            if (isFree === true || webPrice !== undefined) webPrice = 0;
+        } else {
+            // Free -> paid: the free course's 0 prices mean nothing now (a 0
+            // add-on would be "website free with Android", a 0 web price an
+            // unbuyable licence). Prices not sent become "not sold".
+            if (current.is_free === true) {
+                if (webAddonPrice === undefined) webAddonPrice = null;
+                if (webPrice === undefined) webPrice = null;
+            }
+            const after = {
+                app_price: appPrice !== undefined ? appPrice : current.app_price,
+                price: current.price,
+                web_price: webPrice !== undefined ? webPrice : current.web_price,
+            };
+            if (!hasPayableLicence(after)) {
+                return res.status(400).json({
+                    success: false,
+                    code: "NO_PRICE",
+                    message: "Set an Android or Website price of at least ₹1, or mark the course as free.",
+                });
+            }
         }
 
         // If slug is being updated, check if it's unique
@@ -321,13 +396,25 @@ const updateCourse = async (req, res, next) => {
             updates.push(`price = $${paramCount++}`);
             values.push(Number(appPrice));
         }
-        if (req.body.web_addon_price !== undefined) {
+        if (webAddonPrice !== undefined) {
             updates.push(`web_addon_price = $${paramCount++}`);
-            values.push(normalizeAddonPrice(req.body.web_addon_price));
+            values.push(webAddonPrice);
         }
-        if (req.body.web_price !== undefined) {
+        if (webPrice !== undefined) {
             updates.push(`web_price = $${paramCount++}`);
-            values.push(normalizeAddonPrice(req.body.web_price));
+            values.push(webPrice);
+        }
+        if (isFree !== undefined) {
+            updates.push(`is_free = $${paramCount++}`);
+            values.push(isFree);
+        }
+        if (category !== undefined) {
+            updates.push(`category = $${paramCount++}`);
+            values.push(category);
+        }
+        if (languages !== undefined) {
+            updates.push(`languages = $${paramCount++}`);
+            values.push(languages);
         }
         if (icon_name !== undefined) {
             updates.push(`icon_name = $${paramCount++}`);
@@ -335,7 +422,7 @@ const updateCourse = async (req, res, next) => {
         }
         if (is_featured !== undefined) {
             updates.push(`is_featured = $${paramCount++}`);
-            values.push(is_featured);
+            values.push(parseFlag(is_featured));
         }
         if (cover_image !== undefined) {
             updates.push(`cover_image = $${paramCount++}`);
@@ -356,15 +443,11 @@ const updateCourse = async (req, res, next) => {
             `UPDATE courses 
              SET ${updates.join(", ")}
              WHERE id = $${paramCount}
-             RETURNING id, name, slug, description, price, app_price, web_addon_price, web_price, cover_image, icon_name, created_at, updated_at`,
+             RETURNING ${COURSE_COLUMNS}, updated_at`,
             values
         );
 
-        // Normalize image URL before returning
-        const course = {
-            ...result.rows[0],
-            cover_image: normalizeImageUrl(result.rows[0].cover_image),
-        };
+        const course = withLicenceOptions(result.rows[0]);
 
         res.json({
             success: true,
@@ -474,7 +557,7 @@ const purchaseCourse = async (req, res, next) => {
 
         // Check if course exists and is active
         const courseRes = await client.query(
-            `SELECT id, name, price, app_price, web_addon_price, web_price FROM courses WHERE id = $1 AND is_active = true`,
+            `SELECT id, name, price, app_price, web_addon_price, web_price, is_free FROM courses WHERE id = $1 AND is_active = true`,
             [courseId]
         );
 
@@ -487,6 +570,18 @@ const purchaseCourse = async (req, res, next) => {
         }
 
         const course = courseRes.rows[0];
+
+        // Free course: nothing to buy. Every lesson and PDF is already open to
+        // everyone (no payment, KYC, email check or device lock).
+        if (course.is_free === true) {
+            await client.query("ROLLBACK");
+            return res.json({
+                success: true,
+                code: "FREE_COURSE",
+                message: "This course is free. All lessons are open, no purchase needed.",
+                data: { is_free: true, access_granted: true, total: "0.00" },
+            });
+        }
         const includeWebAddon = req.body?.include_web_addon === true;
         const addWebAccess = req.body?.add_web_access === true;
         // 'web' | 'android' | 'both'; older website builds send include_web_addon

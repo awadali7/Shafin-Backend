@@ -832,3 +832,10 @@ CREATE TABLE IF NOT EXISTS course_certificates (
         CHECK (verification_id ~ '^DT-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{2}$')
 );
 CREATE INDEX IF NOT EXISTS idx_course_certificates_user ON course_certificates (user_id);
+
+-- ===========================================================================
+-- Course category, languages, free courses (same as migrations/course_category_language_free.sql)
+-- ===========================================================================
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS category VARCHAR(100);
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS languages TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS is_free BOOLEAN NOT NULL DEFAULT false;

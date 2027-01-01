@@ -197,22 +197,42 @@ describe('issued automatically when the last lesson is watched', () => {
     });
 });
 
-describe('links use the first website address when FRONTEND_URL lists several', () => {
+// The bare https://diagtools.in isn't the website (another host, broken HTTPS):
+// links in emails (password reset!) and certificates must use www.
+describe('links use the www. website address', () => {
     const { verifyUrl } = require('../src/utils/certificates');
     const { getSiteUrl } = require('../src/utils/helpers');
-    const saved = process.env.FRONTEND_URL;
-    afterAll(() => { process.env.FRONTEND_URL = saved; });
-
-    test('production value "https://diagtools.in,https://www.diagtools.in"', () => {
-        process.env.FRONTEND_URL = 'https://diagtools.in,https://www.diagtools.in';
-        expect(getSiteUrl()).toBe('https://diagtools.in');
-        expect(verifyUrl('DT-7K4Q-M2XP-9C')).toBe('https://diagtools.in/verify/DT-7K4Q-M2XP-9C');
+    const saved = { FRONTEND_URL: process.env.FRONTEND_URL, SITE_URL: process.env.SITE_URL };
+    afterEach(() => {
+        for (const [key, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
     });
 
-    test('trailing slash, spaces, or unset', () => {
+    test('production value "https://diagtools.in,https://www.diagtools.in" picks www', () => {
+        process.env.FRONTEND_URL = 'https://diagtools.in,https://www.diagtools.in';
+        expect(getSiteUrl()).toBe('https://www.diagtools.in');
+        expect(verifyUrl('DT-7K4Q-M2XP-9C')).toBe('https://www.diagtools.in/verify/DT-7K4Q-M2XP-9C');
+    });
+
+    test('only the bare domain listed: rewritten to www', () => {
+        process.env.FRONTEND_URL = 'https://diagtools.in/';
+        expect(getSiteUrl()).toBe('https://www.diagtools.in');
+    });
+
+    test('trailing slash, spaces, local dev, or unset', () => {
         process.env.FRONTEND_URL = ' https://www.diagtools.in/ , https://diagtools.in';
         expect(getSiteUrl()).toBe('https://www.diagtools.in');
+        process.env.FRONTEND_URL = 'http://localhost:3000';
+        expect(getSiteUrl()).toBe('http://localhost:3000');
         delete process.env.FRONTEND_URL;
-        expect(getSiteUrl()).toBe('https://diagtools.in');
+        expect(getSiteUrl()).toBe('https://www.diagtools.in');
+    });
+
+    test('SITE_URL wins', () => {
+        process.env.FRONTEND_URL = 'https://diagtools.in,https://www.diagtools.in';
+        process.env.SITE_URL = 'https://learn.diagtools.in/';
+        expect(getSiteUrl()).toBe('https://learn.diagtools.in');
     });
 });

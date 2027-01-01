@@ -140,12 +140,116 @@ const formatVideoEmbedUrl = (url) => {
 };
 
 /**
- * The website's address for links in emails and certificates. FRONTEND_URL
- * may list several origins for CORS ("https://diagtools.in,https://www.diagtools.in"):
- * links use the first one.
+ * The website's address for links in emails and certificates (password reset,
+ * account setup, payment pages).
+ *
+ * SITE_URL wins when set. Otherwise FRONTEND_URL, which may list several
+ * origins for CORS ("https://diagtools.in,https://www.diagtools.in"): links
+ * use its www. entry if it has one, else its first entry.
+ *
+ * The bare https://diagtools.in is not the website (it points at another host
+ * whose HTTPS fails), so a link to it is rewritten to https://www.diagtools.in.
  */
-const getSiteUrl = () =>
-    ((process.env.FRONTEND_URL || "").split(",")[0].trim() || "https://diagtools.in").replace(/\/+$/, "");
+const SITE_DEFAULT = "https://www.diagtools.in";
+const getSiteUrl = () => {
+    const listed = (process.env.FRONTEND_URL || "")
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+    const chosen =
+        (process.env.SITE_URL || "").trim() ||
+        listed.find((entry) => /^https:\/\/www\./i.test(entry)) ||
+        listed[0] ||
+        SITE_DEFAULT;
+    return chosen.replace(/^https?:\/\/diagtools\.in(?=\/|$)/i, SITE_DEFAULT).replace(/\/+$/, "");
+};
+
+/**
+ * The backend's public address. It serves /uploads (lesson PDFs, images), so
+ * links to uploaded files must use it, never the website's address.
+ */
+const getBackendUrl = () =>
+    (
+        process.env.BACKEND_URL ||
+        process.env.API_URL ||
+        (process.env.NODE_ENV === "production" ? "https://api.diagtools.in" : "http://localhost:5001")
+    )
+        .split(",")[0]
+        .trim()
+        .replace(/\/+$/, "");
+
+// Hosts whose /uploads links are really this backend's files. Older lesson
+// PDFs were saved with the website's address (www.diagtools.in, an old
+// *.vercel.app frontend, localhost:3000), which doesn't serve /uploads.
+const isOwnUploadHost = (hostname) =>
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "diagtools.in" ||
+    hostname.endsWith(".diagtools.in") ||
+    hostname.endsWith(".vercel.app");
+
+const safeDecode = (segment) => {
+    try {
+        return decodeURIComponent(segment);
+    } catch {
+        return segment;
+    }
+};
+
+/**
+ * A stored link to an uploaded file, as a working URL: this backend's
+ * address + the /uploads/... path, each path part percent-encoded (file names
+ * have spaces, brackets and & in them, which the Android app can't open raw).
+ * Links to other sites are returned unchanged.
+ */
+const uploadFileUrl = (stored) => {
+    if (!stored || typeof stored !== "string") return stored;
+
+    let path = null;
+    if (stored.startsWith("/uploads/")) {
+        path = stored;
+    } else {
+        const match = stored.match(/^https?:\/\/([^/:]+)(?::\d+)?(\/uploads\/.*)$/i);
+        if (match && isOwnUploadHost(match[1].toLowerCase())) path = match[2];
+    }
+    if (!path) return stored;
+
+    const encoded = path
+        .split("/")
+        .map((segment) => encodeURIComponent(safeDecode(segment)))
+        .join("/");
+    return `${getBackendUrl()}${encoded}`;
+};
+
+/** A lesson's pdfs ([{ name, url }]) with working links. */
+const withLessonPdfUrls = (lesson) => {
+    if (!lesson || !Array.isArray(lesson.pdfs)) return lesson;
+    return {
+        ...lesson,
+        pdfs: lesson.pdfs.map((pdf) => (pdf && pdf.url ? { ...pdf, url: uploadFileUrl(pdf.url) } : pdf)),
+    };
+};
+
+/**
+ * An uploaded file's name on disk: a random prefix + the original name with
+ * anything but letters, digits, dot, dash and underscore turned into "-", so
+ * its link needs no escaping. The original name is kept for display.
+ */
+const safeUploadName = (prefix, originalName) => {
+    const original = String(originalName || "");
+    // The extension is kept apart: files are served by it (.pdf -> application/pdf)
+    const dot = original.lastIndexOf(".");
+    const rawExt = dot > 0 ? original.slice(dot + 1) : "";
+    const ext = /^[A-Za-z0-9]{1,10}$/.test(rawExt) ? `.${rawExt.toLowerCase()}` : "";
+    const base = (ext ? original.slice(0, dot) : original)
+        .normalize("NFKD")
+        .replace(/[^A-Za-z0-9._-]+/g, "-")
+        .replace(/-{2,}/g, "-")
+        .replace(/^[-.]+|[-.]+$/g, "")
+        .slice(0, 100);
+    // Names in other scripts (e.g. Malayalam) have nothing left: "file"
+    return `${prefix}-${base || "file"}${ext}`;
+};
 
 /**
  * Get public URL for uploads/assets
@@ -219,6 +323,10 @@ const normalizeImageUrl = (url) => {
 
 module.exports = {
     getSiteUrl,
+    getBackendUrl,
+    uploadFileUrl,
+    withLessonPdfUrls,
+    safeUploadName,
     generateSlug,
     formatDate,
     isPast,
